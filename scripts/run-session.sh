@@ -198,6 +198,31 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   } >>"$GITHUB_STEP_SUMMARY"
 fi
 
+# Interactive viewers: publish the clickable URL (with token) while the session
+# is up. Opt-in (PUBLISH_CONNECTION=1) because a public repo means a public token.
+if [ "${PUBLISH_CONNECTION:-0}" = "1" ]; then
+  VIEWER="${PUBLISH_URL}/#token=${TOKEN}"
+  echo "VIEWER_URL=${VIEWER}"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    {
+      echo ""
+      echo "### Live viewer"
+      echo ""
+      echo "Open (session \`$SESSION_ID\`, expires with the run):"
+      echo ""
+      echo "$VIEWER"
+      echo ""
+      echo "CLI:"
+      echo ""
+      echo '```sh'
+      echo "export MOBILELAB_URL=$PUBLISH_URL"
+      echo "export MOBILELAB_TOKEN=$TOKEN"
+      echo "export MOBILELAB_SESSION=$SESSION_ID"
+      echo '```'
+    } >> "$GITHUB_STEP_SUMMARY"
+  fi
+fi
+
 E2E_RC=0
 if [ "$RUN_E2E" = "1" ]; then
   echo "== end-to-end verification =="

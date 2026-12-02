@@ -44,6 +44,10 @@ on:
         description: Run the end-to-end verification client
         type: boolean
         default: true
+      publish_connection:
+        description: Put the clickable viewer URL (with token) in the run summary
+        type: boolean
+        default: false
       record:
         description: Record the session to MP4 from the start
         type: boolean
@@ -192,6 +196,7 @@ jobs:
           FPS: ${{ inputs.fps }}
           RUN_TUNNEL: ${{ inputs.tunnel }}
           RUN_E2E: ${{ inputs.e2e && '1' || '0' }}
+          PUBLISH_CONNECTION: ${{ inputs.publish_connection && '1' || '0' }}
           RUN_RECORDING: ${{ inputs.record && '1' || '0' }}
           APP_PATH: ${{ steps.app.outputs.app_path }}
           APP_BUNDLE_ID: ${{ inputs.app_bundle_id }}

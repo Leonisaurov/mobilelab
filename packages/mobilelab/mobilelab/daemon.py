@@ -753,7 +753,7 @@ class Daemon:
         handler.end_headers()
         session.metrics["stream_clients"] += 1
         interval = 1.0 / max(0.5, min(fps, 30.0))
-        refresh_after = 3.0     # resend an unchanged frame this often so proxies stay alive
+        refresh_after = 10.0    # resend an unchanged frame this often so proxies stay alive
         last_sent = 0.0
         last_pull = 0.0
         last_digest = ""

@@ -17,6 +17,7 @@ import time
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
+from urllib.error import HTTPError
 
 from . import __version__
 from .errors import MobileLabError, NotFound
@@ -497,13 +498,24 @@ def cmd_up(args) -> int:
             time.sleep(5)
 
     started = time.time()
+
+    def reachable() -> bool:
+        """Any 2xx means the daemon is there, even if /v1/health is slow."""
+        for path, timeout in ((f"{url}/v1/health", 10), (f"{url}/v1/sessions", 25)):
+            req = urllib.request.Request(path, headers={"Authorization": f"Bearer {token}"})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    if 200 <= resp.status < 300:
+                        return True
+            except HTTPError:
+                return True          # 401/403 still proves something is listening
+            except Exception:  # noqa: BLE001 - not up yet, or too slow to answer
+                continue
+        return False
+
     while time.time() - started < args.wait:
-        try:
-            with urllib.request.urlopen(f"{url}/v1/health", timeout=8) as resp:
-                if resp.status == 200:
-                    break
-        except Exception:  # noqa: BLE001 - the daemon is not up yet
-            pass
+        if reachable():
+            break
         time.sleep(10)
     else:
         raise MobileLabError(
@@ -514,10 +526,21 @@ def cmd_up(args) -> int:
     # The workflow creates the device session itself; wait for it to be ready.
     # Use the control token: a session token is scoped to its own session and
     # would be refused for the session list.
-    http = HttpClient(url, token, timeout=30)
+    http = HttpClient(url, token, timeout=60)
     session = None
+    busy = 0
     while time.time() - started < args.wait:
-        payload = http.json("GET", "/v1/sessions", timeout=30)
+        try:
+            payload = http.json("GET", "/v1/sessions", timeout=60)
+        except MobileLabError as exc:
+            # A daemon in the middle of a cold boot can take tens of seconds to
+            # answer a trivial GET; that is not a reason to abandon the session.
+            busy += 1
+            if not args.json and busy % 3 == 1:
+                print(f"  daemon slow ({exc.code or 'timeout'}); still waiting")
+            time.sleep(10)
+            continue
+        busy = 0
         ready = [s for s in payload.get("sessions", [])
                  if s.get("status") in ("ready", "booting", "creating")]
         if ready:

@@ -143,6 +143,11 @@ class HttpClient:
         except urllib.error.URLError as exc:
             raise MobileLabError(f"cannot reach {url}: {exc.reason}",
                                  code="connection_failed", status=502) from exc
+        except (TimeoutError, OSError) as exc:
+            # socket timeouts are not URLError: without this they escape as raw
+            # exceptions and can kill a session mid-preparation.
+            raise MobileLabError(f"request to {url} failed: {exc}",
+                                 code="timeout", status=504) from exc
 
     def json(self, method: str, path: str, **kwargs) -> Any:
         status, payload, _ = self.request(method, path, **kwargs)

@@ -279,10 +279,11 @@ class IOSBackend(Backend):
                            ("buffer", "/buffer")):
             try:
                 status, _payload, _headers = self.http.request(
-                    "GET", f"{self.base}{path}", timeout=10)
+                    "GET", f"{self.base}{path}", timeout=5)
                 # 200 = served; 405/415 = route exists but wants POST/JSON; 404 = absent
                 routes[name] = status not in (404, 501)
-            except MobileLabError:
+            except Exception as exc:  # noqa: BLE001 - a probe must never break boot
+                self.log(f"route probe {name} failed: {exc}")
                 routes[name] = False
         return routes
 

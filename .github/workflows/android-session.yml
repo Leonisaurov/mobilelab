@@ -28,8 +28,10 @@ on:
         type: string
         default: "4"
       tunnel:
-        type: boolean
-        default: true
+        description: Public access mechanism
+        type: choice
+        options: [ssh, cloudflared, none]
+        default: ssh
       e2e:
         type: boolean
         default: true
@@ -58,8 +60,8 @@ on:
         type: string
         default: "4"
       tunnel:
-        type: boolean
-        default: false
+        type: string
+        default: "none"
       e2e:
         type: boolean
         default: true
@@ -165,6 +167,22 @@ jobs:
           APK=$(find app-input -name '*.apk' | head -1 || true)
           echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
 
+      - name: Materialize relay credentials
+        if: inputs.tunnel == 'ssh'
+        env:
+          RELAY_KEY: ${{ secrets.MOBILELAB_RELAY_KEY }}
+          RELAY_TARGET: ${{ vars.MOBILELAB_RELAY_TARGET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELAY_KEY:-}" ]; then
+            echo "::error::secret MOBILELAB_RELAY_KEY is not set (needed for tunnel=ssh)"; exit 1
+          fi
+          install -d -m 700 "$RUNNER_TEMP/relay"
+          printf '%s\n' "$RELAY_KEY" > "$RUNNER_TEMP/relay/id_ed25519"
+          chmod 600 "$RUNNER_TEMP/relay/id_ed25519"
+          echo "MOBILELAB_RELAY_KEY=$RUNNER_TEMP/relay/id_ed25519" >> "$GITHUB_ENV"
+          echo "MOBILELAB_RELAY_TARGET=${RELAY_TARGET:-mlrelay@163.192.151.24}" >> "$GITHUB_ENV"
+
       - name: Run MobileLab session
         id: session
         env:
@@ -174,7 +192,7 @@ jobs:
           RUNTIME: ${{ inputs.api_level }}
           TTL: ${{ inputs.ttl }}
           FPS: ${{ inputs.fps }}
-          RUN_TUNNEL: ${{ inputs.tunnel && '1' || '0' }}
+          RUN_TUNNEL: ${{ inputs.tunnel }}
           RUN_E2E: ${{ inputs.e2e && '1' || '0' }}
           APP_PATH: ${{ steps.app.outputs.apk_path || steps.apk.outputs.apk_path }}
           APP_BUNDLE_ID: ${{ inputs.app_bundle_id || 'com.mobilelab.demo' }}

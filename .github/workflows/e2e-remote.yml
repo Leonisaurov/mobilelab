@@ -66,12 +66,27 @@ jobs:
           "$SDK/cmdline-tools/latest/bin/sdkmanager" --install \
             "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
 
+      - name: Materialize relay credentials
+        env:
+          RELAY_KEY: ${{ secrets.MOBILELAB_RELAY_KEY }}
+          RELAY_TARGET: ${{ vars.MOBILELAB_RELAY_TARGET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELAY_KEY:-}" ]; then
+            echo "::error::secret MOBILELAB_RELAY_KEY is not set"; exit 1
+          fi
+          install -d -m 700 "$RUNNER_TEMP/relay"
+          printf '%s\n' "$RELAY_KEY" > "$RUNNER_TEMP/relay/id_ed25519"
+          chmod 600 "$RUNNER_TEMP/relay/id_ed25519"
+          echo "MOBILELAB_RELAY_KEY=$RUNNER_TEMP/relay/id_ed25519" >> "$GITHUB_ENV"
+          echo "MOBILELAB_RELAY_TARGET=${RELAY_TARGET:-mlrelay@163.192.151.24}" >> "$GITHUB_ENV"
+
       - name: Start session in the background
         env:
           MODE: interactive
           PLATFORM: ${{ inputs.platform }}
           TTL: ${{ inputs.ttl }}
-          RUN_TUNNEL: "1"
+          RUN_TUNNEL: "ssh"
           RUN_E2E: "0"
           FPS: "6"
         run: |

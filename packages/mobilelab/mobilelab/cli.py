@@ -201,7 +201,7 @@ def cmd_disconnect(args) -> int:
 
 def cmd_daemon(args) -> int:
     from .daemon import Daemon
-    from .tunnel import Tunnel, mask, write_step_summary
+    from .tunnel import SshRelayTunnel, Tunnel, mask, write_step_summary
     import signal
 
     daemon = Daemon(bind=args.bind, port=args.port, root=args.root,
@@ -216,8 +216,17 @@ def cmd_daemon(args) -> int:
         daemon.log(f"using caller-supplied public origin: {public_url}")
     elif args.tunnel:
         base = f"http://{args.bind}:{args.port}"
-        tunnel = Tunnel(args.port, daemon.log,
-                        attempts=1 if args.tunnel_optional else 2)
+        if args.tunnel_mode == "ssh":
+            tunnel = SshRelayTunnel(
+                args.port, daemon.log,
+                target=args.relay or None,
+                key=args.relay_key or None,
+                remote_port=args.relay_port,
+                public_origin=args.relay_public_origin)
+            daemon.log(f"ssh relay mode: {tunnel.target} :{tunnel.remote_port}")
+        else:
+            tunnel = Tunnel(args.port, daemon.log,
+                            attempts=1 if args.tunnel_optional else 2)
         try:
             public_url = tunnel.start()
             daemon.tunnel = tunnel
@@ -535,6 +544,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=8787)
     p.add_argument("--root", default="./runs")
     p.add_argument("--tunnel", action="store_true")
+    p.add_argument("--tunnel-mode", choices=["cloudflared", "ssh"], default="cloudflared",
+                   help="cloudflared quick tunnel on the runner, or a reverse SSH "
+                        "forward to a relay host that runs cloudflared")
+    p.add_argument("--relay", default=None, help="ssh relay target (user@host)")
+    p.add_argument("--relay-key", default=None, help="ssh private key for the relay")
+    p.add_argument("--relay-port", type=int, default=None,
+                   help="loopback port bound on the relay (default 18080)")
+    p.add_argument("--relay-public-origin", default=None,
+                   help="public origin the relay already serves for that port")
     p.add_argument("--tunnel-optional", action="store_true",
                    help="continue on loopback if the tunnel cannot start")
     p.add_argument("--public-origin", default=None,

@@ -31,6 +31,41 @@ Not exercised by this run: the model fallback (Intel has iPhone 17 too, so the
 exact model was found) and the `launchctl` retry (simctl returned normally). Both
 are covered by unit tests.
 
+### `mobilelab up` / `down` — the whole flow from a shell
+
+Run [`46982558780`](https://github.com/Leonisaurov/mobilelab/actions/runs/46982558780),
+dispatched by `mobilelab up android --ttl 10m --wait 900` from this Linux machine
+with nothing running beforehand:
+
+```
+mobilelab connect https://mobilelab.dolci-vita.link --token ***
+  saved … (profile: ~/.config/mobilelab/profile.json, 0600)
+  note: … is not answering yet (502 Bad Gateway); `mobilelab up ios|android` starts one
+
+mobilelab up android --ttl 10m --wait 900 --json        → rc=0
+  session 6b0bdbd5316e · android · ready
+  info: pixel_7, API 35, x86_64, avd mobilelab_35_pixel_7, boot 22.67 s
+  kvm : {accessible: true, present: true, mode: "0o666"}
+  screen 1080x2400 · system-images;android-35;google_apis;x86_64
+
+mobilelab status            (no URL, no token, no session id)
+  session 6b0bdbd5316e · android · ready · pixel_7 · remaining 552s
+
+mobilelab down android --json
+  {"cancelled_run": 46982558780, "stopped": ["6b0bdbd5316e"]}
+  → health 502 afterwards, run marked cancelled
+```
+
+Two things that had to be fixed before this worked, both invisible in the manual
+flow: `connect` refused to save anything unless a daemon was already answering
+(but that is exactly when you need it configured), and `up` polled the session
+list with a session-scoped token, which the daemon refuses for the list. Run
+matching also compares `createdAt` with `calendar.timegm` — `time.mktime` applies
+the local offset and made every run look hours old.
+
+Only `up android` was exercised; `up ios` differs in the workflow name and in
+needing the macOS pool.
+
 ## Verified end to end
 
 ### iOS — device, screen, tree, input, recording, auth
@@ -124,7 +159,7 @@ no artefacts) with MJPEG as the automatic fallback.
 
 | Claim | Why not |
 | --- | --- |
-| `mobilelab up` from queue to ready device | never observed end to end (steps verified individually) |
+| `mobilelab up ios` end to end | only `up android` was exercised; the iOS path needs the macOS pool |
 | MCP server driven by a real agent | the server starts and speaks the protocol; no end-to-end agent run is recorded |
 | iOS typing of non-ASCII | pinned beta supports it via pasteboard; only ASCII was exercised |
 | `launchctl` fallback inside `launch_app` | the Intel run's launch returned normally, so the retry path did not fire |

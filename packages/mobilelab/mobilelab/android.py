@@ -208,7 +208,24 @@ class AndroidBackend(Backend):
         else:
             self.log(f"reusing AVD {name}")
         self.avd_name = name
+        self._verify_avd_exists()
         return name, image
+
+    def _verify_avd_exists(self) -> None:
+        """`avdmanager create` and `emulator -avd` have to agree on where AVDs live.
+
+        They only agree when both are given the same ANDROID_AVD_HOME (or neither
+        is). This check turns a silent "Unknown AVD name" into a clear error.
+        """
+        proc = run([self.emulator_bin, "-list-avds"], timeout=120, check=False)
+        avds = (proc.stdout or b"").decode("utf-8", "replace").split()
+        if self.avd_name not in avds:
+            avd_home = os.environ.get("ANDROID_AVD_HOME") or os.path.expanduser("~/.android/avd")
+            raise EnvironmentBlocked(
+                f"AVD {self.avd_name!r} is not visible to the emulator "
+                f"(ANDROID_AVD_HOME={avd_home}); emulator lists: {avds}",
+                detail={"avd_home": avd_home,
+                        "dir": sorted(os.listdir(avd_home)) if os.path.isdir(avd_home) else []})
 
     def _launch_emulator(self, wipe: bool = False) -> None:
         assert self.avd_name
@@ -236,9 +253,7 @@ class AndroidBackend(Backend):
         started = time.time()
         self.proc = subprocess.Popen(args, stdout=fh, stderr=subprocess.STDOUT,
                                      start_new_session=True,
-                                     env={**os.environ, "ANDROID_SDK_ROOT": self.sdk,
-                                          "ANDROID_AVD_HOME": os.environ.get(
-                                              "ANDROID_AVD_HOME", os.path.expanduser("~/.android/avd"))})
+                                     env={**os.environ, "ANDROID_SDK_ROOT": self.sdk})
         self.serial = f"emulator-{port}"
         self._wait_boot(timeout=float(os.environ.get("MOBILELAB_BOOT_TIMEOUT", 420)))
         self._boot_seconds = round(time.time() - started, 2)

@@ -81,3 +81,28 @@ class ScreenrecordProbeTests(unittest.TestCase):
     def test_garbage_from_a_missing_tool_is_not_evidence(self):
         from mobilelab.android import _screenrecord_started
         self.assertFalse(_screenrecord_started("", "stat: not found"))
+
+
+class AndroidInstallRecoveryTests(unittest.TestCase):
+    """A cached AVD can hold an older build signed with another key."""
+
+    def test_conflicting_signature_names_the_package(self):
+        from mobilelab.android import _conflicting_package
+        out = ("Performing Streamed Install\nadb: failed to install demo.apk: Failure "
+               "[INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package com.mobilelab.demo "
+               "signatures do not match newer version; ignoring!]")
+        self.assertEqual(_conflicting_package(out), "com.mobilelab.demo")
+
+    def test_other_failures_are_not_treated_as_signature_conflicts(self):
+        from mobilelab.android import _conflicting_package
+        self.assertIsNone(_conflicting_package("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]"))
+        self.assertIsNone(_conflicting_package("Success"))
+
+    def test_success_output_is_decoded_from_both_streams(self):
+        from mobilelab.android import _decode_install
+
+        class P:
+            stdout = b"Performing Streamed Install\n"
+            stderr = b"Success\n"
+
+        self.assertIn("Success", _decode_install(P()))

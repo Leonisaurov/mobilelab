@@ -121,6 +121,7 @@ jobs:
             /usr/local/lib/android/sdk/system-images
             /usr/local/lib/android/sdk/emulator
             ~/.android/avd
+            ~/.android/mobilelab-debug.keystore
           key: avd-${{ inputs.api_level }}-${{ inputs.device }}-${{ runner.os }}
 
       - name: Install emulator runtime libraries

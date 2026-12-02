@@ -52,6 +52,27 @@ def _screenrecord_started(pid_probe: str, remote_size: str) -> bool:
     return size.isdigit() and int(size) > 0
 
 
+def _decode_install(proc) -> str:
+    """adb writes some of its install chatter to stdout and some to stderr."""
+    return ((proc.stdout or b"") + b"\n" + (proc.stderr or b"")).decode("utf-8", "replace").strip()
+
+
+def _conflicting_package(output: str) -> Optional[str]:
+    """Package name from INSTALL_FAILED_UPDATE_INCOMPATIBLE, if that is the error.
+
+    Seen on a cached AVD that still holds an older build of the demo app: the
+    signature changed, so `install -r` refuses to replace it and the fix is to
+    uninstall the stale copy first.
+    """
+    if "INSTALL_FAILED_UPDATE_INCOMPATIBLE" not in output:
+        return None
+    match = re.search(r"Existing package ([\w.]+) signatures do not match", output)
+    if match:
+        return match.group(1)
+    match = re.search(r"package:?\s+([a-zA-Z][\w.]*)\s+signatures", output)
+    return match.group(1) if match else None
+
+
 class AndroidBackend(Backend):
     platform = "android"
     SUPPORTED: Dict[str, Optional[str]] = {
@@ -563,11 +584,21 @@ class AndroidBackend(Backend):
         if not path.endswith(".apk"):
             raise DeviceError(f"not an .apk: {path}")
         started = time.time()
-        proc = self._adb("install", "-r", "-t", path, timeout=600, check=True)
-        out = (proc.stdout or b"").decode("utf-8", "replace").strip()
-        if "Success" not in out:
-            raise DeviceError(f"adb install did not report Success: {out[:400]}")
-        return {"installed": path, "seconds": round(time.time() - started, 2), "output": out}
+        proc = self._adb("install", "-r", "-t", path, timeout=600, check=False)
+        out = _decode_install(proc)
+        package = _conflicting_package(out)
+        if proc.returncode != 0 and package:
+            # `adb install -r` cannot replace a package signed with another key —
+            # and a cached AVD can perfectly well still hold an older build of the
+            # demo app. Uninstall the stale one and install again, saying so.
+            self.log(f"{package} is installed with a different signature; replacing it")
+            self._shell("pm", "uninstall", package, timeout=180, check=False)
+            proc = self._adb("install", "-r", "-t", path, timeout=600, check=False)
+            out = _decode_install(proc)
+        if proc.returncode != 0 or "Success" not in out:
+            raise DeviceError(f"adb install failed: {out[:400]}")
+        return {"installed": path, "seconds": round(time.time() - started, 2),
+                "replaced": package, "output": out}
 
     def uninstall_app(self, params: Dict[str, Any]) -> Dict[str, Any]:
         package = params.get("bundle_id") or params.get("package")

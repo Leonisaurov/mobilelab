@@ -340,14 +340,7 @@ class IOSBackend(Backend):
                            ("screenshot", "/screenshot"),
                            ("pasteboard", "/pasteboard"),
                            ("buffer", "/buffer")):
-            try:
-                status, _payload, _headers = self.http.request(
-                    "GET", f"{self.base}{path}", timeout=5)
-                # 200 = served; 405/415 = route exists but wants POST/JSON; 404 = absent
-                routes[name] = status not in (404, 501)
-            except Exception as exc:  # noqa: BLE001 - a probe must never break boot
-                self.log(f"route probe {name} failed: {exc}")
-                routes[name] = False
+            routes[name] = self._probe_route(path)
         # /stream.avcc is an endless binary stream that may stay silent until the
         # encoder produces its first chunk, so trust the response status and close
         # immediately — reading here would mark a working route as missing.
@@ -365,6 +358,27 @@ class IOSBackend(Backend):
             self.log(f"route probe avcc failed: {exc}")
             routes["avcc"] = False
         return routes
+
+    def _probe_route(self, path: str) -> bool:
+        """Does this build serve `path`? A slow device must not read as "absent".
+
+        The first call after boot can take seconds (the accessibility bridge is
+        still warming), so a timeout is retried once before we give up and
+        degrade — the alternative is a session that silently refuses element refs.
+        """
+        assert self.http is not None
+        for attempt in (1, 2):
+            try:
+                status, _payload, _headers = self.http.request(
+                    "GET", f"{self.base}{path}", timeout=15)
+                # 200 = served; 405/415 = route exists but wants POST/JSON; 404 = absent
+                return status not in (404, 501)
+            except Exception as exc:  # noqa: BLE001 - a probe must never break boot
+                if attempt == 2:
+                    self.log(f"route probe {path} failed: {exc}")
+                    return False
+                time.sleep(1.5)
+        return False
 
     def _stop_serve_sim(self) -> None:
         self._drop_ws()

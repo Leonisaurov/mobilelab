@@ -5,6 +5,7 @@ to learn that a lexicographic sort is not a version sort.
 """
 import unittest
 
+from mobilelab.errors import MobileLabError
 from mobilelab.ios import IOSBackend, _device_rank
 
 
@@ -74,6 +75,42 @@ class PickDeviceTypeTests(unittest.TestCase):
 
         with self.assertRaises(NotFound):
             bare_backend("Nokia 3310")._pick_device_type()
+
+
+class ProbeRouteTests(unittest.TestCase):
+    """A slow device must not be mistaken for one without the route."""
+
+    class FakeHttp:
+        def __init__(self, responses):
+            self.responses = list(responses)
+            self.calls = 0
+
+        def request(self, method, path, timeout=None):  # noqa: ARG002
+            self.calls += 1
+            item = self.responses.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item      # already a (status, payload, headers) tuple
+
+    def backend(self, responses):
+        backend = object.__new__(IOSBackend)
+        backend.device_id = "X"          # `base` is a property built from this
+        backend.http = self.FakeHttp(responses)
+        backend.log = lambda *_a, **_k: None
+        return backend
+
+    def test_timeout_is_retried_once(self):
+        backend = self.backend([MobileLabError("timed out", code="device_error"), (200, b"", {})])
+        self.assertTrue(backend._probe_route("/ax/snapshot"))
+        self.assertEqual(backend.http.calls, 2)
+
+    def test_two_timeouts_mean_absent(self):
+        backend = self.backend([MobileLabError("timed out"), MobileLabError("timed out")])
+        self.assertFalse(backend._probe_route("/ax/snapshot"))
+
+    def test_404_is_absent_and_405_is_present(self):
+        self.assertFalse(self.backend([(404, b"", {})])._probe_route("/x"))
+        self.assertTrue(self.backend([(405, b"", {})])._probe_route("/x"))
 
 
 if __name__ == "__main__":

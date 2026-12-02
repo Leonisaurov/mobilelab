@@ -137,7 +137,7 @@ fi
 
 echo "== creating session =="
 START_ARGS=(--server "$SERVER_URL" --token "$TOKEN" start "$PLATFORM"
-            --ttl "$TTL" --fps "$FPS" --wait "$E2E_DEVICE_WAIT" --json)
+            --ttl "$TTL" --fps "$FPS" --wait 0 --json)
 [ -n "$DEVICE" ] && START_ARGS+=(--device "$DEVICE")
 [ -n "$RUNTIME" ] && START_ARGS+=(--runtime "$RUNTIME")
 [ -n "$APP_PATH" ] && START_ARGS+=(--app "$APP_PATH")
@@ -148,7 +148,9 @@ set +e
 ( cd "$ROOT" && "${ML[@]}" "${START_ARGS[@]}" ) | tee "$RUNS_DIR/start.json"
 START_RC=${PIPESTATUS[0]}
 set -e
-if [ "$START_RC" -ne 0 ]; then
+# rc 0 = ready already, rc 6 = created but still booting (that is what --wait 0
+# returns); anything else is a real failure.
+if [ "$START_RC" -ne 0 ] && [ "$START_RC" -ne 6 ]; then
   echo "session start failed (rc=$START_RC)"; tail -60 "$RUNS_DIR/daemon.out"; exit "$START_RC"
 fi
 
@@ -172,6 +174,41 @@ PY
 )"
 echo "session_id=$SESSION_ID"
 if [ -z "$SESSION_ID" ]; then echo "could not parse session id"; exit 1; fi
+
+# Creating a session returns immediately (a device that takes four minutes to
+# boot must not hold a request open through a proxy). Wait for it here instead,
+# with a single budget covering boot + install + launch: boot alone measured
+# 225 s on an Intel runner and install another 60 s, which overran the old
+# `start --wait` window and was reported as a failed session.
+READY_TIMEOUT="${DEVICE_READY_TIMEOUT:-900}"
+ready_start=$(date +%s)
+while :; do
+  STATUS_OUT="$( cd "$ROOT" && "${ML[@]}" --server "$SERVER_URL" --token "$TOKEN" \
+    status --session "$SESSION_ID" --json 2>/dev/null || true )"
+  STATUS="$(printf '%s' "$STATUS_OUT" | python3 -c 'import json,sys
+try:
+    print(json.load(sys.stdin)["session"]["status"])
+except Exception:
+    print("unknown")')"
+  elapsed=$(( $(date +%s) - ready_start ))
+  echo "  device: $STATUS (${elapsed}s)"
+  case "$STATUS" in
+    ready) break ;;
+    failed|stopped)
+      echo "session ended as $STATUS"
+      printf '%s' "$STATUS_OUT" | python3 -c 'import json,sys
+try:
+    err=json.load(sys.stdin)["session"].get("error") or {}
+    print("  reason:", err.get("message") or err.get("error") or "unknown")
+except Exception: pass'
+      tail -40 "$RUNS_DIR/daemon.out"; exit 6 ;;
+  esac
+  if [ "$elapsed" -ge "$READY_TIMEOUT" ]; then
+    echo "device did not become ready within ${READY_TIMEOUT}s"
+    tail -60 "$RUNS_DIR/daemon.out"; exit 7
+  fi
+  sleep 5
+done
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {

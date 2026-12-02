@@ -351,8 +351,15 @@ class IOSBackend(Backend):
         # HID input but reports "Accessibility unavailable on this simulator".
         # serve-sim's own CI does exactly this (`open -ga Simulator`) after boot.
         if os.environ.get("MOBILELAB_SIMULATOR_GUI", "1") != "0":
-            proc = run(["open", "-ga", "Simulator"], timeout=60, check=False)
-            self.log(f"opened Simulator.app (rc={proc.returncode}) for accessibility")
+            # Best effort with a short timeout: `open` can block for a minute on a
+            # cold runner, and a missing GUI must not kill the session — frames and
+            # HID work without it; only the accessibility tree needs it.
+            try:
+                proc = run(["open", "-ga", "Simulator"], timeout=20, check=False)
+                self.log(f"opened Simulator.app (rc={proc.returncode}) for accessibility")
+            except MobileLabError as exc:
+                self.log(f"could not open Simulator.app ({exc.message}); "
+                         f"continuing without the accessibility GUI")
             time.sleep(3)
 
     def _device_state(self, udid: str) -> str:

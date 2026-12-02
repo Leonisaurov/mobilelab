@@ -1,0 +1,209 @@
+name: android-session
+
+# Reusable Android session on a GitHub-hosted Ubuntu runner with KVM.
+# Same three modes as ios-session.yml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Execution mode
+        type: choice
+        options: [ci, interactive, agentic]
+        default: ci
+      device:
+        description: AVD device profile (pixel_7, pixel_tablet, ...)
+        type: string
+        default: "pixel_7"
+      api_level:
+        description: Android API level / system image
+        type: number
+        default: 35
+      ttl:
+        description: Session lifetime
+        type: string
+        default: "25m"
+      fps:
+        description: Live frame relay cap
+        type: string
+        default: "4"
+      tunnel:
+        type: boolean
+        default: true
+      e2e:
+        type: boolean
+        default: true
+      app_artifact:
+        description: Artifact containing a .apk
+        type: string
+        default: ""
+      app_bundle_id:
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: ci
+      device:
+        type: string
+        default: "pixel_7"
+      api_level:
+        type: number
+        default: 35
+      ttl:
+        type: string
+        default: "25m"
+      fps:
+        type: string
+        default: "4"
+      tunnel:
+        type: boolean
+        default: false
+      e2e:
+        type: boolean
+        default: true
+      app_artifact:
+        type: string
+        default: ""
+      app_bundle_id:
+        type: string
+        default: ""
+    outputs:
+      session_url:
+        value: ${{ jobs.session.outputs.session_url }}
+      session_id:
+        value: ${{ jobs.session.outputs.session_id }}
+      e2e_ok:
+        value: ${{ jobs.session.outputs.e2e_ok }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-session-${{ github.ref }}-${{ inputs.api_level }}
+  cancel-in-progress: false
+
+jobs:
+  session:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      session_url: ${{ steps.collect.outputs.session_url }}
+      session_id: ${{ steps.collect.outputs.session_id }}
+      e2e_ok: ${{ steps.collect.outputs.e2e_ok }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # GitHub-hosted Ubuntu runners expose /dev/kvm but not to the runner user;
+      # this is the documented remedy from ReactiveCircus/android-emulator-runner.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache system image
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/system-images
+            /usr/local/lib/android/sdk/emulator
+            ~/.android/avd
+          key: avd-${{ inputs.api_level }}-${{ inputs.device }}-${{ runner.os }}
+
+      - name: Install emulator + system image
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platform-tools" "emulator" \
+            "system-images;android-${{ inputs.api_level }};google_apis;x86_64"
+          "$SDK/emulator/emulator" -version | head -2
+
+      - name: Build demo APK
+        id: apk
+        run: |
+          set -euo pipefail
+          chmod +x scripts/*.sh
+          bash scripts/build-android-apk.sh
+          echo "apk_path=$GITHUB_WORKSPACE/build/android/MobileLabDemo.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Download app artifact
+        if: inputs.app_artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.app_artifact }}
+          path: app-input
+
+      - name: Resolve app path
+        id: app
+        if: inputs.app_artifact != ''
+        run: |
+          APK=$(find app-input -name '*.apk' | head -1 || true)
+          echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
+
+      - name: Run MobileLab session
+        id: session
+        env:
+          MODE: ${{ inputs.mode }}
+          PLATFORM: android
+          DEVICE: ${{ inputs.device }}
+          RUNTIME: ${{ inputs.api_level }}
+          TTL: ${{ inputs.ttl }}
+          FPS: ${{ inputs.fps }}
+          RUN_TUNNEL: ${{ inputs.tunnel && '1' || '0' }}
+          RUN_E2E: ${{ inputs.e2e && '1' || '0' }}
+          APP_PATH: ${{ steps.app.outputs.apk_path || steps.apk.outputs.apk_path }}
+          APP_BUNDLE_ID: ${{ inputs.app_bundle_id || 'com.mobilelab.demo' }}
+          MOBILELAB_TOKEN: ${{ secrets.mobilelab_tunnel_token || '' }}
+        run: |
+          set -uo pipefail
+          chmod +x bin/mobilelab scripts/*.sh
+          bash scripts/run-session.sh 2>&1 | tee session.log
+          exit ${PIPESTATUS[0]}
+
+      - name: Collect outputs
+        id: collect
+        if: always()
+        run: |
+          sid=$(python3 - <<'PY' || true
+          import glob, json
+          best = ("", 0)
+          for path in glob.glob("runs/*/session.json"):
+              data = json.load(open(path))
+              if data.get("created_at", 0) > best[1]:
+                  best = (data.get("id", ""), data.get("created_at", 0))
+          print(best[0])
+          PY
+          )
+          url=$(python3 -c "import json;print(json.load(open('runs/client.json'))['base_url'])" 2>/dev/null || echo "")
+          echo "session_id=$sid" >> "$GITHUB_OUTPUT"
+          echo "session_url=$url" >> "$GITHUB_OUTPUT"
+          if [ -f runs/e2e-report.json ]; then
+            echo "e2e_ok=$(python3 -c "import json;print('true' if json.load(open('runs/e2e-report.json'))['ok'] else 'false')")" >> "$GITHUB_OUTPUT"
+          else
+            echo "e2e_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-session-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            runs/
+            session.log
+            build/android/
+          if-no-files-found: warn
+          retention-days: 14

@@ -172,17 +172,20 @@ def run_op(args, op: str, params: Dict[str, Any], out: Out) -> Any:
 # ── commands ───────────────────────────────────────────────────────────────
 def cmd_connect(args) -> int:
     url = args.url.rstrip("/")
-    probe = HttpClient(url, args.token, timeout=20)
+    token = getattr(args, "token", None)
+    if not token:
+        raise MobileLabError("connect needs --token", code="usage", status=2)
+    probe = HttpClient(url, token, timeout=20)
     health = probe.json("GET", "/v1/health")
     if not health.get("ok"):
         raise MobileLabError("server did not answer /v1/health", code="connection_failed", status=502)
     me = probe.json("GET", "/v1/capabilities")
-    profile = {"url": url, "token": args.token, "session": args.session}
+    profile = {"url": url, "token": token, "session": getattr(args, "session", None)}
     save_profile(profile)
     print(f"connected to {url} (mobilelab {me.get('version')}, {len(me.get('operations') or [])} operations)")
-    if args.session:
-        print(f"default session: {args.session}")
     print(f"profile: {PROFILE_PATH} (0600)")
+    if getattr(args, "session", None):
+        print(f"default session: {args.session}")
     return EXIT_OK
 
 
@@ -446,8 +449,8 @@ def dispatch(args) -> int:
         "terminate": lambda a: {"bundle_id": a.bundle},
         "uninstall": lambda a: {"bundle_id": a.bundle},
         "apps": lambda a: {},
-        "find": lambda a: {"text": a.text, "timeout": a.timeout},
-        "idle": lambda a: {"timeout": a.timeout},
+        "find": lambda a: {"text": a.text, "timeout": a.wait},
+        "idle": lambda a: {"timeout": a.wait},
         "restart": lambda a: {},
         "reset": lambda a: {},
         "info": lambda a: {},
@@ -463,6 +466,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mobilelab",
                                      description="Remote mobile device sessions for humans and agents.")
     parser.add_argument("--version", action="version", version=f"mobilelab {__version__}")
+    # Global flags are accepted both before and after the subcommand: agents
+    # habitually write `mobilelab tap 10 20 --json`, so the flags have to work
+    # in both positions. SUPPRESS keeps the subparser defaults from clobbering
+    # values already parsed by the top-level parser.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--server", default=argparse.SUPPRESS,
+                        help="daemon base URL (default: profile or MOBILELAB_URL)")
+    common.add_argument("--token", default=argparse.SUPPRESS,
+                        help="bearer token (default: profile or MOBILELAB_TOKEN)")
+    common.add_argument("--session", default=argparse.SUPPRESS,
+                        help="session id (default: the only ready session)")
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                        help="machine-readable output")
+    common.add_argument("--timeout", type=float, default=argparse.SUPPRESS,
+                        help="request timeout seconds")
     parser.add_argument("--server", help="daemon base URL (default: profile or MOBILELAB_URL)")
     parser.add_argument("--token", help="bearer token (default: profile or MOBILELAB_TOKEN)")
     parser.add_argument("--session", help="session id (default: the only ready session)")
@@ -470,27 +488,27 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout", type=float, default=120, help="request timeout seconds")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("connect", help="save a server URL + token")
+    def add(name: str, **kwargs) -> argparse.ArgumentParser:
+        return sub.add_parser(name, parents=[common], **kwargs)
+
+    p = add("connect", help="save a server URL + token")
     p.add_argument("url")
-    p.add_argument("--token", required=True)
-    p.add_argument("--session")
     p.set_defaults(func=cmd_connect)
 
-    p = sub.add_parser("disconnect", help="forget the saved server")
+    p = add("disconnect", help="forget the saved server")
     p.set_defaults(func=cmd_disconnect)
 
-    p = sub.add_parser("daemon", help="run the control plane (on the runner)")
+    p = add("daemon", help="run the control plane (on the runner)")
     p.add_argument("--bind", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8787)
     p.add_argument("--root", default="./runs")
-    p.add_argument("--token")
     p.add_argument("--tunnel", action="store_true")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--max-upload", type=int, default=512 * 1024 * 1024)
     p.add_argument("--session-spec", help="JSON SessionConfig to create at startup")
     p.set_defaults(func=cmd_daemon)
 
-    p = sub.add_parser("start", help="start a session")
+    p = add("start", help="start a session")
     p.add_argument("platform", choices=["ios", "android"])
     p.add_argument("--device")
     p.add_argument("--runtime")
@@ -507,116 +525,116 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wait", type=float, default=300, help="seconds to wait for ready (0 = return immediately)")
     p.set_defaults(func=cmd_start)
 
-    p = sub.add_parser("sessions", help="list sessions")
+    p = add("sessions", help="list sessions")
     p.set_defaults(func=cmd_sessions)
 
-    p = sub.add_parser("status", help="show one session")
+    p = add("status", help="show one session")
     p.set_defaults(func=cmd_status)
 
-    p = sub.add_parser("stop", help="stop a session")
+    p = add("stop", help="stop a session")
     p.set_defaults(func=cmd_stop)
 
-    p = sub.add_parser("devices", help="list devices known to the runner")
+    p = add("devices", help="list devices known to the runner")
     p.add_argument("--platform", default="ios", choices=["ios", "android"])
     p.set_defaults(func=cmd_devices)
 
-    p = sub.add_parser("runtimes", help="list runtimes / system images")
+    p = add("runtimes", help="list runtimes / system images")
     p.add_argument("--platform", default="ios", choices=["ios", "android"])
     p.set_defaults(func=cmd_runtimes)
 
-    p = sub.add_parser("capabilities", help="what can this device (or daemon) do")
+    p = add("capabilities", help="what can this device (or daemon) do")
     p.add_argument("--platform", action="store_true", help="per-session device capabilities")
     p.set_defaults(func=cmd_capabilities)
 
-    p = sub.add_parser("screenshot", help="download a screenshot")
+    p = add("screenshot", help="download a screenshot")
     p.add_argument("-o", "--output")
     p.add_argument("--stdout", action="store_true")
     p.set_defaults(func=cmd_screenshot)
 
-    p = sub.add_parser("tap", help="tap at pixel coordinates or an element ref")
+    p = add("tap", help="tap at pixel coordinates or an element ref")
     p.add_argument("x", nargs="?", type=float)
     p.add_argument("y", nargs="?", type=float)
     p.add_argument("--ref")
     p.add_argument("--settle", action="store_true")
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("swipe", help="swipe between two pixel points")
+    p = add("swipe", help="swipe between two pixel points")
     p.add_argument("x1", type=float); p.add_argument("y1", type=float)
     p.add_argument("x2", type=float); p.add_argument("y2", type=float)
     p.add_argument("--duration", type=int, default=400)
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("scroll", help="scroll at the screen centre (positive dy = down)")
+    p = add("scroll", help="scroll at the screen centre (positive dy = down)")
     p.add_argument("dy", type=float)
     p.add_argument("--dx", type=float, default=0)
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("type", help="type text into the focused field")
+    p = add("type", help="type text into the focused field")
     p.add_argument("text")
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("press", help="press a hardware/named key")
+    p = add("press", help="press a hardware/named key")
     p.add_argument("key")
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("rotate", help="rotate the device")
+    p = add("rotate", help="rotate the device")
     p.add_argument("orientation", nargs="?", default="portrait")
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("open", help="open a URL or deep link")
+    p = add("open", help="open a URL or deep link")
     p.add_argument("url")
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("inspect", help="dump the UI tree")
+    p = add("inspect", help="dump the UI tree")
     p.set_defaults(func=cmd_inspect)
 
-    p = sub.add_parser("find", help="wait for an element to appear")
+    p = add("find", help="wait for an element to appear")
     p.add_argument("text")
-    p.add_argument("--timeout", type=float, default=20)
+    p.add_argument("--wait", type=float, default=20, help="seconds to wait")
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("idle", help="wait until the UI stops changing")
-    p.add_argument("--timeout", type=float, default=20)
+    p = add("idle", help="wait until the UI stops changing")
+    p.add_argument("--wait", type=float, default=20, help="seconds to wait")
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("install", help="upload and install an app")
+    p = add("install", help="upload and install an app")
     p.add_argument("path")
     p.set_defaults(func=cmd_install)
 
-    p = sub.add_parser("launch", help="launch an app by bundle id")
+    p = add("launch", help="launch an app by bundle id")
     p.add_argument("bundle")
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("terminate", help="terminate an app")
+    p = add("terminate", help="terminate an app")
     p.add_argument("bundle")
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("uninstall", help="uninstall an app")
+    p = add("uninstall", help="uninstall an app")
     p.add_argument("bundle")
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("apps", help="list installed apps")
+    p = add("apps", help="list installed apps")
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("logs", help="fetch device logs")
+    p = add("logs", help="fetch device logs")
     p.add_argument("--seconds", type=int, default=30)
     p.add_argument("--limit", type=int, default=200)
     p.add_argument("--filter")
     p.add_argument("--priority", default="V")
     p.set_defaults(func=cmd_logs)
 
-    p = sub.add_parser("record", help="start/stop a screen recording")
+    p = add("record", help="start/stop a screen recording")
     p.add_argument("action", choices=["start", "stop"])
     p.add_argument("-o", "--output")
     p.set_defaults(func=cmd_record)
 
-    p = sub.add_parser("restart", help="restart the device")
+    p = add("restart", help="restart the device")
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("reset", help="wipe and reboot the device")
+    p = add("reset", help="wipe and reboot the device")
     p.set_defaults(func=dispatch)
 
-    p = sub.add_parser("info", help="device information")
+    p = add("info", help="device information")
     p.set_defaults(func=dispatch)
     return parser
 

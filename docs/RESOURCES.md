@@ -82,6 +82,34 @@ Asset naming differs per OS (`cloudflared-linux-amd64` is a bare binary,
 `cloudflared-darwin-arm64.tgz` is a tarball) — verified against the release API
 and fixed in `tunnel.py` after a real 404 on macOS.
 
+### SSH relay + cloudflared on the relay — chosen for repeat runs
+
+Cloudflare rate-limits quick-tunnel provisioning per IP (`429 [10000]
+Tunnelstore request failed`), and GitHub-hosted runners exhaust it after a handful
+of sessions. `tunnel=ssh` therefore does:
+
+    runner 127.0.0.1:8787 --ssh -R--> relay 127.0.0.1:<random> --cloudflared--> https://<name>.trycloudflare.com
+
+Why this shape and not the alternatives:
+
+* **No inbound ports**: the runner dials out; nothing is opened on the relay.
+  (On the Oracle box we used, only 22/80/1023/443 are reachable anyway — 8443 is
+  blocked by the cloud firewall, and 443 is taken by an existing service.)
+* **No DNS change**: it works with a hostname Cloudflare hands out.
+* **Least privilege**: a dedicated `mlrelay` user whose `authorized_keys` entry is
+  `restrict,port-forwarding,permitlisten="127.0.0.1:*"` — it can open loopback
+  forwards and nothing else is implied by policy.
+* **No orphans**: the remote `cloudflared` runs in the foreground of its SSH
+  channel, so closing the channel stops the tunnel; the runner never needs sudo
+  on the relay.
+* **No port collisions**: a random loopback port per attempt (a stale forward
+  from a killed run holds its port and would otherwise look like a bind failure).
+
+To get a *fixed* name (e.g. `mobilelab.your.domain`), point the relay's own
+reverse proxy or named tunnel at that loopback port and pass
+`--relay-public-origin https://mobilelab.your.domain`; the daemon then skips the
+remote cloudflared entirely.
+
 ### MCP — official SDK behaviour, hand-rolled server
 
 The spec's stdio transport (newline-delimited JSON-RPC 2.0) is implemented

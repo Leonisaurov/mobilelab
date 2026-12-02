@@ -55,6 +55,18 @@ Nothing here is a placeholder for something that secretly works.
   `environment_blocked` rather than falling back to software emulation (which
   would take 10+ minutes to boot and would be useless interactively).
 
+## Accessibility
+
+- **iOS needs Simulator.app for the UI tree.** Frame capture and HID input work on
+  a purely headless boot, but serve-sim's accessibility bridge answers
+  `503 ax_unavailable` until the Simulator GUI process exists. The backend runs
+  `open -ga Simulator` after `bootstatus` (what serve-sim's own CI does) and
+  retries the tree a few times. Set `MOBILELAB_SIMULATOR_GUI=0` only if you do
+  not need the tree.
+- **Android's tree comes from `uiautomator dump`**, which is a full-window dump
+  (no per-node refs). Element lookup is by text/content-desc/resource-id and the
+  centre of its bounds.
+
 ## Infrastructure
 
 - **Cloudflare quick tunnels are rate-limited.** Several runs in a few minutes

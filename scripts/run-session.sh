@@ -37,7 +37,10 @@ echo "::add-mask::$TOKEN"
 
 cleanup() {
   echo "== cleanup =="
-  ( cd "$ROOT" && "${ML[@]}" --server "$SERVER_URL" --token "$TOKEN" sessions --json ) \
+  # Every call here is bounded: a wedged device (bootstatus that never returns)
+  # used to leave the job running until GitHub's 60-minute timeout, which also
+  # blocked the concurrency group for the next run.
+  ( cd "$ROOT" && timeout 60 "${ML[@]}" --server "$SERVER_URL" --token "$TOKEN" sessions --json ) \
     >"$RUNS_DIR/sessions-final.json" 2>/dev/null || true
   for sid in $(python3 - "$RUNS_DIR/sessions-final.json" <<'PY' 2>/dev/null
 import json,sys
@@ -49,11 +52,21 @@ for s in data.get("sessions", []):
     print(s["id"])
 PY
   ); do
-    ( cd "$ROOT" && "${ML[@]}" --server "$SERVER_URL" --token "$TOKEN" stop --session "$sid" --json ) \
+    ( cd "$ROOT" && timeout 120 "${ML[@]}" --server "$SERVER_URL" --token "$TOKEN" stop --session "$sid" --json ) \
       >/dev/null 2>&1 || true
   done
   if [ -n "${DAEMON_PID:-}" ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
     kill -TERM "$DAEMON_PID" 2>/dev/null || true
+    # `wait` has no timeout: a daemon stuck in a subprocess would hang the job.
+    for _ in $(seq 1 15); do
+      kill -0 "$DAEMON_PID" 2>/dev/null || break
+      sleep 1
+    done
+    if kill -0 "$DAEMON_PID" 2>/dev/null; then
+      echo "daemon still alive after 15s; killing it"
+      kill -KILL "$DAEMON_PID" 2>/dev/null || true
+      pkill -KILL -f "mobilelab.cli daemon" 2>/dev/null || true
+    fi
     wait "$DAEMON_PID" 2>/dev/null || true
   fi
 }

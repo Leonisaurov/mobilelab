@@ -722,11 +722,14 @@ class Daemon:
         total = 0
         first_frame_at: Optional[float] = None
         content_type = None
+        sample = b""
         try:
             for frame in backend.stream_frames():
                 frames += 1
                 total += len(frame.payload)
                 content_type = frame.content_type
+                if len(sample) < 120:
+                    sample += frame.payload[:120]
                 if first_frame_at is None:
                     first_frame_at = time.time()
                 if time.time() >= deadline:
@@ -741,6 +744,7 @@ class Daemon:
             "first_frame_seconds": round(first_frame_at - started, 2) if first_frame_at else None,
             "seconds": round(time.time() - started, 2),
             "avg_fps": round(frames / max(0.001, time.time() - started), 2),
+            "sample_hex": sample[:80].hex(),
         }
 
     def thumbnail(self, session: Session) -> bytes:

@@ -123,6 +123,26 @@ def center_of(node: Dict[str, Any]) -> Optional[tuple]:
     return None
 
 
+def first_ref(node: Any) -> Optional[Dict[str, Any]]:
+    """First accessibility node that carries a serve-sim ref (@eN) and a label."""
+    if isinstance(node, dict):
+        ref = node.get("ref") or node.get("element_ref")
+        label = node.get("label") or node.get("title") or node.get("value") or node.get("text")
+        if ref and label:
+            return node
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                found = first_ref(value)
+                if found:
+                    return found
+    elif isinstance(node, list):
+        for item in node:
+            found = first_ref(item)
+            if found:
+                return found
+    return None
+
+
 def find_by_text(node: Any, needle: str) -> Optional[Dict[str, Any]]:
     if isinstance(node, dict):
         for key in ("text", "label", "value", "title", "content_desc"):
@@ -204,7 +224,8 @@ def count_stream_frames(server: str, token: str, sid: str, seconds: float = 6.0)
                 break
             buffer += chunk
             payload += len(chunk)
-            frames = buffer.count(b"\xff\xd8\xff")
+            # Android screencap frames are PNG, iOS/serve-sim frames are JPEG.
+            frames = buffer.count(b"\xff\xd8\xff") + buffer.count(b"\x89PNG\r\n\x1a\n")
             if len(buffer) > 2_000_000:
                 buffer = buffer[-1_000_000:]
     except Exception as exc:  # noqa: BLE001 - the read is best-effort by design
@@ -286,6 +307,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         if before == after:
             print("  note: tapping the app grid centre did not change pixels "
                   "(may be an empty home-screen area); continuing", flush=True)
+
+        # 1b) semantic interaction: tap an element ref and require a real change
+        if args.platform == "ios":
+            candidate = first_ref(tree)
+            if candidate:
+                before_texts = set(collect_text(tree))
+                t = time.time()
+                client.op("tap", ref=candidate["ref"])
+                time.sleep(2.5)
+                tree_after = client.op("get_ui_tree")
+                after_texts = set(collect_text(tree_after))
+                moved = after_texts != before_texts
+                report.ok("tap_by_ref", {"ref": candidate["ref"],
+                                         "label": candidate.get("label") or candidate.get("title"),
+                                         "tree_changed": moved,
+                                         "new_texts": sorted(after_texts - before_texts)[:5]},
+                          round(time.time() - t, 2))
+                if not moved:
+                    report.fail("tap_by_ref_changed", "tapping the element changed nothing")
+                client.op("press_key", key="home")
+                time.sleep(1.5)
 
         # 2) swipe + home button must not break the session
         client.op("swipe", x1=w // 2, y1=int(h * 0.75), x2=w // 2, y2=int(h * 0.35),
@@ -402,9 +444,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         if frames == 0:
             print(f"  warn: no frames in 6s (status={stream_status}, "
                   f"bytes={stream_bytes})", flush=True)
-        report.ok("stream_frames", {"jpeg_frames": frames, "bytes": stream_bytes,
-                                    "http_status": stream_status},
+        probe = {}
+        try:
+            probe = http.json("GET", f"/v1/sessions/{sid}/stream.probe?seconds=4", timeout=30)
+        except MobileLabError as exc:
+            probe = {"error": exc.message}
+        report.ok("stream_frames", {"frames": frames, "bytes": stream_bytes,
+                                    "http_status": stream_status, "backend_probe": probe},
                   round(time.time() - t, 2))
+        if frames == 0 or not probe.get("frames"):
+            report.fail("stream_verified", "the live stream carried no frames",
+                        {"client_frames": frames, "backend_probe": probe})
 
         session = client.session()
         report.ok("artifacts", {"files": session.get("artifacts"),

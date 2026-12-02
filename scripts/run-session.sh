@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# Runner-side session orchestrator used by the reusable workflows.
+#
+#   MODE=ci           boot, verify end-to-end, tear down
+#   MODE=interactive  boot, publish an authenticated tunnel, hold until TTL
+#   MODE=agentic      same as interactive, plus MCP/CLI connection details
+#
+# Everything runs on the runner; the only thing that leaves is the authenticated
+# MobileLab HTTP surface (and, when asked, a cloudflared quick tunnel in front
+# of it).
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PYTHONPATH="${ROOT}/packages/mobilelab${PYTHONPATH:+:${PYTHONPATH}}"
+ML=(python3 -m mobilelab.cli)
+
+MODE="${MODE:-ci}"
+PLATFORM="${PLATFORM:-ios}"
+DEVICE="${DEVICE:-}"
+RUNTIME="${RUNTIME:-}"
+TTL="${TTL:-25m}"
+FPS="${FPS:-8}"
+RUN_TUNNEL="${RUN_TUNNEL:-1}"
+RUN_RECORDING="${RUN_RECORDING:-0}"
+RUN_E2E="${RUN_E2E:-1}"
+APP_PATH="${APP_PATH:-}"
+APP_BUNDLE_ID="${APP_BUNDLE_ID:-}"
+E2E_DEVICE_WAIT="${E2E_DEVICE_WAIT:-420}"
+RUNS_DIR="${RUNS_DIR:-$ROOT/runs}"
+
+mkdir -p "$RUNS_DIR"
+
+PORT="${MOBILELAB_PORT:-8787}"
+TOKEN="${MOBILELAB_TOKEN:-$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')}"
+export MOBILELAB_TOKEN="$TOKEN"
+echo "::add-mask::$TOKEN"
+
+cleanup() {
+  echo "== cleanup =="
+  ( cd "$ROOT" && "${ML[@]}" --server "$SERVER_URL" --token "$TOKEN" sessions --json ) \
+    >"$RUNS_DIR/sessions-final.json" 2>/dev/null || true
+  for sid in $(python3 - "$RUNS_DIR/sessions-final.json" <<'PY' 2>/dev/null
+import json,sys
+try:
+    data = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+for s in data.get("sessions", []):
+    print(s["id"])
+PY
+  ); do
+    ( cd "$ROOT" && "${ML[@]}" --server "$SERVER_URL" --token "$TOKEN" stop --session "$sid" --json ) \
+      >/dev/null 2>&1 || true
+  done
+  if [ -n "${DAEMON_PID:-}" ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
+    kill -TERM "$DAEMON_PID" 2>/dev/null || true
+    wait "$DAEMON_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+echo "== starting daemon (mode=$MODE platform=$PLATFORM) =="
+DAEMON_ARGS=(daemon --port "$PORT" --root "$RUNS_DIR" --token "$TOKEN" --verbose)
+if [ "$RUN_TUNNEL" = "1" ]; then
+  DAEMON_ARGS+=(--tunnel)
+fi
+( cd "$ROOT" && "${ML[@]}" "${DAEMON_ARGS[@]}" >"$RUNS_DIR/daemon.out" 2>&1 ) &
+DAEMON_PID=$!
+
+for i in $(seq 1 90); do
+  if curl -sf -m 2 "http://127.0.0.1:$PORT/v1/health" >/dev/null 2>&1; then
+    break
+  fi
+  if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+    echo "daemon died during startup:"; tail -40 "$RUNS_DIR/daemon.out"; exit 1
+  fi
+  sleep 1
+done
+curl -sf -m 5 "http://127.0.0.1:$PORT/v1/health" >/dev/null || { tail -40 "$RUNS_DIR/daemon.out"; exit 1; }
+
+SERVER_URL="$(python3 - "$RUNS_DIR" <<'PY'
+import json, os, sys
+root = sys.argv[1]
+path = os.path.join(root, "connection.json")
+if os.path.isfile(path):
+    print(json.load(open(path))["base_url"])
+else:
+    print("http://127.0.0.1:8787")
+PY
+)"
+echo "server_url=$SERVER_URL"
+python3 - "$RUNS_DIR" "$TOKEN" "$SERVER_URL" "$MODE" <<'PY'
+import json, os, sys
+root, token, url, mode = sys.argv[1:5]
+bundle = {"base_url": url, "token": token, "mode": mode,
+          "viewer": f"{url}/#token={token}"}
+open(os.path.join(root, "client.json"), "w").write(json.dumps(bundle, indent=2))
+PY
+
+# Tunnel URL needs a moment to resolve publicly.
+if [ "$RUN_TUNNEL" = "1" ]; then sleep 5; fi
+
+echo "== creating session =="
+START_ARGS=(--server "$SERVER_URL" --token "$TOKEN" start "$PLATFORM"
+            --ttl "$TTL" --fps "$FPS" --wait "$E2E_DEVICE_WAIT" --json)
+[ -n "$DEVICE" ] && START_ARGS+=(--device "$DEVICE")
+[ -n "$RUNTIME" ] && START_ARGS+=(--runtime "$RUNTIME")
+[ -n "$APP_PATH" ] && START_ARGS+=(--app "$APP_PATH")
+[ -n "$APP_BUNDLE_ID" ] && START_ARGS+=(--bundle-id "$APP_BUNDLE_ID")
+[ "$RUN_RECORDING" = "1" ] && START_ARGS+=(--recording)
+
+set +e
+( cd "$ROOT" && "${ML[@]}" "${START_ARGS[@]}" ) | tee "$RUNS_DIR/start.json"
+START_RC=${PIPESTATUS[0]}
+set -e
+if [ "$START_RC" -ne 0 ]; then
+  echo "session start failed (rc=$START_RC)"; tail -60 "$RUNS_DIR/daemon.out"; exit "$START_RC"
+fi
+
+SESSION_ID="$(python3 - "$RUNS_DIR/start.json" <<'PY'
+import json, sys
+raw = open(sys.argv[1]).read()
+dec, idx = json.JSONDecoder(), 0
+while idx < len(raw):
+    ch = raw[idx:idx+1].strip()
+    if not ch:
+        idx += 1
+        continue
+    if ch == "{":
+        obj, end = dec.raw_decode(raw, idx)
+        if isinstance(obj, dict) and "session" in obj:
+            print(obj["session"]["id"]); break
+        idx = end
+    else:
+        idx += 1
+PY
+)"
+echo "session_id=$SESSION_ID"
+if [ -z "$SESSION_ID" ]; then echo "could not parse session id"; exit 1; fi
+
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  {
+    echo "## MobileLab session"
+    echo ""
+    echo "| field | value |"
+    echo "| --- | --- |"
+    echo "| mode | \`$MODE\` |"
+    echo "| platform | \`$PLATFORM\` |"
+    echo "| session | \`$SESSION_ID\` |"
+    echo "| device | \`${DEVICE:-auto}\` |"
+    echo "| runtime | \`${RUNTIME:-auto}\` |"
+    echo "| api | \`$SERVER_URL\` |"
+    echo "| tunnel | \`$RUN_TUNNEL\` |"
+    echo ""
+    echo "Connect from any machine:"
+    echo ""
+    echo '```sh'
+    echo "export MOBILELAB_URL=$SERVER_URL"
+    echo "export MOBILELAB_TOKEN=<token from the client.json artifact or step log>"
+    echo "export MOBILELAB_SESSION=$SESSION_ID"
+    echo "mobilelab status"
+    echo '```'
+  } >>"$GITHUB_STEP_SUMMARY"
+fi
+
+E2E_RC=0
+if [ "$RUN_E2E" = "1" ]; then
+  echo "== end-to-end verification =="
+  E2E_ARGS=(--server "$SERVER_URL" --token "$TOKEN" --session "$SESSION_ID"
+            --platform "$PLATFORM" --report "$RUNS_DIR/e2e-report.json")
+  [ -n "$APP_BUNDLE_ID" ] && E2E_ARGS+=(--bundle-id "$APP_BUNDLE_ID")
+  ( cd "$ROOT" && python3 -m mobilelab.e2e "${E2E_ARGS[@]}" ) | tee "$RUNS_DIR/e2e.log"
+  E2E_RC=${PIPESTATUS[0]}
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    python3 - "$RUNS_DIR/e2e-report.json" >>"$GITHUB_STEP_SUMMARY" <<'PY'
+import json, sys
+try:
+    r = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+print("\n### E2E checks\n")
+print("| check | ok | detail |")
+print("| --- | --- | --- |")
+for c in r.get("checks", []):
+    detail = c.get("detail") or c.get("message") or ""
+    if isinstance(detail, (dict, list)):
+        detail = json.dumps(detail)[:120].replace("|", "\\|")
+    print(f"| {c['check']} | {'yes' if c['ok'] else 'NO'} | {str(detail)[:140]} |")
+print(f"\nTotal duration: {r.get('duration_seconds')}s")
+PY
+  fi
+fi
+
+if [ "$MODE" = "interactive" ] || [ "$MODE" = "agentic" ]; then
+  HOLD_SECONDS="$(python3 - "$TTL" <<'PY'
+import sys
+v = sys.argv[1]
+units = {"s": 1, "m": 60, "h": 3600}
+if v and v[-1] in units:
+    print(int(float(v[:-1]) * units[v[-1]]) - 45)
+else:
+    print(int(float(v)) - 45)
+PY
+)"
+  [ "$HOLD_SECONDS" -lt 30 ] && HOLD_SECONDS=30
+  echo "== holding session for up to ${HOLD_SECONDS}s (mode=$MODE) =="
+  end=$(( $(date +%s) + HOLD_SECONDS ))
+  while [ "$(date +%s)" -lt "$end" ]; do
+    status="$( cd "$ROOT" && "${ML[@]}" --server "$SERVER_URL" --token "$TOKEN" \
+      status --session "$SESSION_ID" --json 2>/dev/null \
+      | python3 -c 'import json,sys
+try:
+    print(json.load(sys.stdin)["session"]["status"])
+except Exception:
+    print("unknown")' )"
+    if [ "$status" != "ready" ]; then
+      echo "session is $status; ending hold"
+      break
+    fi
+    sleep 20
+  done
+fi
+
+echo "== stopping session =="
+( cd "$ROOT" && "${ML[@]}" --server "$SERVER_URL" --token "$TOKEN" \
+  stop --session "$SESSION_ID" --json ) | tee "$RUNS_DIR/stop.json" || true
+
+exit "$E2E_RC"

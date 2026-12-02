@@ -1,0 +1,643 @@
+"""``mobilelab`` — the client CLI.
+
+Works from any machine that can reach the daemon: Linux against a macOS
+runner is the primary case. Every command has a ``--json`` form for agents and
+a human form for people, and every failure maps to a documented exit code.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional
+
+from . import __version__
+from .errors import MobileLabError, NotFound
+from .util import HttpClient, write_json_file
+
+EXIT_OK = 0
+EXIT_GENERIC = 1
+EXIT_USAGE = 2
+EXIT_AUTH = 3
+EXIT_NOT_FOUND = 4
+EXIT_UNSUPPORTED = 5
+EXIT_STATE = 6
+EXIT_TIMEOUT = 7
+EXIT_DEVICE = 8
+
+EXIT_MAP = {
+    "unauthorized": EXIT_AUTH,
+    "not_found": EXIT_NOT_FOUND,
+    "unsupported_operation": EXIT_UNSUPPORTED,
+    "conflict": EXIT_STATE,
+    "timeout": EXIT_TIMEOUT,
+    "device_error": EXIT_DEVICE,
+    "backend_error": EXIT_DEVICE,
+    "environment_blocked": EXIT_DEVICE,
+    "bad_request": EXIT_USAGE,
+    "connection_failed": EXIT_DEVICE,
+    "tunnel_failed": EXIT_DEVICE,
+}
+
+PROFILE_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME",
+                                          os.path.expanduser("~/.config")), "mobilelab")
+PROFILE_PATH = os.path.join(PROFILE_DIR, "profile.json")
+
+
+# ── connection profile ─────────────────────────────────────────────────────
+def load_profile() -> Dict[str, Any]:
+    try:
+        with open(PROFILE_PATH, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_profile(profile: Dict[str, Any]) -> None:
+    os.makedirs(PROFILE_DIR, mode=0o700, exist_ok=True)
+    write_json_file(PROFILE_PATH, profile)
+    try:
+        os.chmod(PROFILE_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def resolve_connection(args) -> tuple:
+    profile = load_profile()
+    url = args.server or os.environ.get("MOBILELAB_URL") or profile.get("url")
+    token = args.token or os.environ.get("MOBILELAB_TOKEN") or profile.get("token")
+    session = args.session or os.environ.get("MOBILELAB_SESSION") or profile.get("session")
+    if not url:
+        raise MobileLabError(
+            "no server configured; run `mobilelab connect <url> --token <token>` "
+            "or pass --server/--token or set MOBILELAB_URL/MOBILELAB_TOKEN",
+            code="usage", status=2)
+    if not token:
+        raise MobileLabError("no token configured for %s" % url, code="usage", status=2)
+    return url, token, session
+
+
+def client(args) -> HttpClient:
+    url, token, _ = resolve_connection(args)
+    return HttpClient(url, token, timeout=getattr(args, "timeout", 120) or 120)
+
+
+# ── output helpers ─────────────────────────────────────────────────────────
+class Out:
+    def __init__(self, as_json: bool):
+        self.as_json = as_json
+
+    def emit(self, payload: Any) -> None:
+        if self.as_json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            self._human(payload)
+
+    def _human(self, payload: Any) -> None:
+        if isinstance(payload, dict):
+            if "sessions" in payload and isinstance(payload["sessions"], list):
+                self._sessions(payload["sessions"])
+                return
+            if "session" in payload and isinstance(payload["session"], dict):
+                self._session(payload["session"])
+                return
+            for key, value in payload.items():
+                if isinstance(value, (dict, list)):
+                    print(f"{key}: {json.dumps(value, indent=2)}")
+                else:
+                    print(f"{key}: {value}")
+            return
+        if isinstance(payload, list):
+            for item in payload:
+                print(item)
+            return
+        print(payload)
+
+    @staticmethod
+    def _sessions(sessions: List[Dict[str, Any]]) -> None:
+        if not sessions:
+            print("no sessions")
+            return
+        print(f"{'ID':<14}{'PLATFORM':<10}{'STATUS':<10}{'DEVICE':<22}{'REMAINING':>10}")
+        for s in sessions:
+            print(f"{s['id']:<14}{s['platform']:<10}{s['status']:<10}"
+                  f"{(s.get('device') or '-'):<22}{int(s.get('remaining_seconds') or 0):>9}s")
+
+    @staticmethod
+    def _session(s: Dict[str, Any]) -> None:
+        print(f"session      {s['id']}")
+        print(f"platform     {s['platform']}")
+        print(f"status       {s['status']}")
+        print(f"device       {s.get('device') or (s.get('info') or {}).get('model') or '-'}")
+        print(f"runtime      {s.get('runtime') or (s.get('info') or {}).get('runtime') or '-'}")
+        print(f"remaining    {int(s.get('remaining_seconds') or 0)}s")
+        if s.get("error"):
+            print(f"error        {s['error'].get('error')}: {s['error'].get('message')}")
+        artifacts = s.get("artifacts") or []
+        if artifacts:
+            print(f"artifacts    {', '.join(artifacts[-6:])}")
+
+
+def pick_session(args) -> str:
+    _url, _token, session = resolve_connection(args)
+    if session:
+        return session
+    payload = client(args).json("GET", "/v1/sessions")
+    sessions = payload.get("sessions") or []
+    ready = [s for s in sessions if s.get("status") == "ready"]
+    if len(ready) == 1:
+        return ready[0]["id"]
+    if not sessions:
+        raise NotFound("no sessions; start one with `mobilelab start ios`")
+    raise MobileLabError(
+        "several sessions are open; pass --session <id> (or set MOBILELAB_SESSION). "
+        "Open sessions: " + ", ".join(f"{s['id']}({s['platform']},{s['status']})" for s in sessions),
+        code="usage", status=2)
+
+
+def run_op(args, op: str, params: Dict[str, Any], out: Out) -> Any:
+    sid = pick_session(args)
+    payload = client(args).json("POST", f"/v1/sessions/{sid}/ops",
+                                body={"op": op, "args": params})
+    out.emit({"session": sid, "op": op, "result": payload.get("result"),
+              "seconds": payload.get("seconds")})
+    return payload.get("result")
+
+
+# ── commands ───────────────────────────────────────────────────────────────
+def cmd_connect(args) -> int:
+    url = args.url.rstrip("/")
+    probe = HttpClient(url, args.token, timeout=20)
+    health = probe.json("GET", "/v1/health")
+    if not health.get("ok"):
+        raise MobileLabError("server did not answer /v1/health", code="connection_failed", status=502)
+    me = probe.json("GET", "/v1/capabilities")
+    profile = {"url": url, "token": args.token, "session": args.session}
+    save_profile(profile)
+    print(f"connected to {url} (mobilelab {me.get('version')}, {len(me.get('operations') or [])} operations)")
+    if args.session:
+        print(f"default session: {args.session}")
+    print(f"profile: {PROFILE_PATH} (0600)")
+    return EXIT_OK
+
+
+def cmd_disconnect(args) -> int:
+    profile = load_profile()
+    profile.pop("url", None)
+    profile.pop("token", None)
+    profile.pop("session", None)
+    save_profile(profile)
+    print("disconnected")
+    return EXIT_OK
+
+
+def cmd_daemon(args) -> int:
+    from .daemon import Daemon
+    from .tunnel import Tunnel, mask, write_step_summary
+    import signal
+
+    daemon = Daemon(bind=args.bind, port=args.port, root=args.root,
+                    token=args.token or None, verbose=args.verbose,
+                    max_upload=args.max_upload)
+    mask(daemon.token)
+    daemon.log(f"token: {'*' * 12} (masked)")
+    tunnel = None
+    if args.tunnel:
+        base = f"http://{args.bind}:{args.port}"
+        tunnel = Tunnel(args.port, daemon.log)
+        public = tunnel.start()
+        daemon.tunnel = tunnel
+        daemon.public_origin = public
+        write_step_summary(
+            "\n### MobileLab daemon\n\n"
+            f"- API: `{public}`\n"
+            f"- Token: `{daemon.token}`\n"
+            f"- Viewer: `{public}/#token={daemon.token}`\n")
+        bundle = {"base_url": public, "token": daemon.token,
+                  "created_at": time.time()}
+        write_json_file(os.path.join(daemon.root, "connection.json"), bundle)
+        daemon.log(f"connection bundle written to {os.path.join(daemon.root, 'connection.json')}")
+    else:
+        write_step_summary(
+            "\n### MobileLab daemon\n\n"
+            f"- API: `http://{args.bind}:{args.port}` (loopback only)\n"
+            f"- Token: `{daemon.token}`\n")
+    if args.session_spec:
+        spec = json.loads(args.session_spec)
+        daemon.manager.create(spec)
+        daemon.log(f"auto-created session {spec.get('platform')}")
+
+    def bye(*_a):
+        daemon.log("shutdown requested")
+        if tunnel:
+            tunnel.stop()
+        daemon.stop()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGINT, bye)
+    try:
+        daemon.serve()
+    finally:
+        if tunnel:
+            tunnel.stop()
+    return EXIT_OK
+
+
+def cmd_start(args) -> int:
+    body: Dict[str, Any] = {"platform": args.platform}
+    for name in ("device", "runtime", "arch", "codec", "app", "bundle_id", "memory_mb"):
+        value = getattr(args, name, None)
+        if value is not None:
+            body[name] = value
+    if args.api_level:
+        body["api_level"] = args.api_level
+    if args.ttl:
+        body["ttl"] = args.ttl
+    if args.idle:
+        body["idle_timeout"] = args.idle
+    if args.fps:
+        body["max_fps"] = args.fps
+    body["recording"] = bool(args.recording)
+    http = client(args)
+    wait = args.wait if args.wait is not None else 300
+    payload = http.json("POST", f"/v1/sessions?wait={wait}", body=body,
+                        timeout=wait + 120)
+    session = payload["session"]
+    out = Out(args.json)
+    out.emit({"session": session})
+    if args.json:
+        print(json.dumps({"session_id": session["id"], "status": session["status"]}))
+    return EXIT_OK if session["status"] == "ready" else EXIT_STATE
+
+
+def cmd_sessions(args) -> int:
+    Out(args.json).emit(client(args).json("GET", "/v1/sessions"))
+    return EXIT_OK
+
+
+def cmd_status(args) -> int:
+    sid = pick_session(args)
+    payload = client(args).json("GET", f"/v1/sessions/{sid}")
+    Out(args.json).emit(payload)
+    return EXIT_OK
+
+
+def cmd_stop(args) -> int:
+    sid = pick_session(args)
+    payload = client(args).json("DELETE", f"/v1/sessions/{sid}")
+    Out(args.json).emit(payload)
+    return EXIT_OK
+
+
+def cmd_devices(args) -> int:
+    payload = client(args).json("GET", f"/v1/devices?platform={args.platform}")
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        for dev in payload.get("devices", []):
+            print(f"{dev.get('id'):<40}{dev.get('state'):<12}{dev.get('name')}")
+    return EXIT_OK
+
+
+def cmd_runtimes(args) -> int:
+    payload = client(args).json("GET", f"/v1/runtimes?platform={args.platform}")
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        for rt in payload.get("runtimes", []):
+            print(f"{rt.get('id') or rt.get('name'):<60}{rt.get('version') or rt.get('api_level')}")
+    return EXIT_OK
+
+
+def cmd_capabilities(args) -> int:
+    http = client(args)
+    if args.platform:
+        sid = pick_session(args)
+        payload = http.json("GET", f"/v1/sessions/{sid}/ops")
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            for op, meta in sorted(payload["operations"].items()):
+                mark = "yes" if meta.get("supported") else "no "
+                note = meta.get("note") or meta.get("reason") or ""
+                print(f"{mark} {op:<20}{note}")
+        return EXIT_OK
+    payload = http.json("GET", "/v1/capabilities")
+    print(json.dumps(payload, indent=2) if args.json else "\n".join(payload["operations"]))
+    return EXIT_OK
+
+
+def cmd_screenshot(args) -> int:
+    sid = pick_session(args)
+    target = args.output or f"mobilelab-{sid}-{int(time.time())}.png"
+    http = client(args)
+    http.json("POST", f"/v1/sessions/{sid}/ops",
+              body={"op": "screenshot", "args": {"name": os.path.basename(target)}})
+    blob = http.get_bytes(f"/v1/sessions/{sid}/artifacts/{urllib.parse.quote(os.path.basename(target))}")
+    if args.stdout:
+        sys.stdout.buffer.write(blob)
+    else:
+        with open(target, "wb") as fh:
+            fh.write(blob)
+        if args.json:
+            print(json.dumps({"path": os.path.abspath(target), "bytes": len(blob),
+                              "session": sid}))
+        else:
+            print(f"saved {os.path.abspath(target)} ({len(blob)} bytes)")
+    return EXIT_OK
+
+
+def cmd_inspect(args) -> int:
+    result = run_op(args, "get_ui_tree", {}, Out(True))
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return EXIT_OK
+    def walk(node, depth=0):
+        text = node.get("text") or node.get("label") or node.get("content_desc") or ""
+        rid = node.get("resource_id") or node.get("identifier") or ""
+        ref = node.get("ref") or ""
+        cls = (node.get("class") or node.get("type") or "").split(".")[-1]
+        click = "*" if node.get("clickable") else " "
+        if text or rid or ref:
+            print(f"{'  ' * depth}{click}{cls:<22}{ref:<8}{text[:60]!r} {rid[:40]}")
+        for child in node.get("children") or []:
+            walk(child, depth + 1)
+    tree = result.get("tree") if isinstance(result, dict) else result
+    if isinstance(tree, list):
+        for item in tree:
+            walk(item)
+    elif isinstance(tree, dict):
+        walk(tree)
+    return EXIT_OK
+
+
+def cmd_logs(args) -> int:
+    result = run_op(args, "get_logs", {"seconds": args.seconds, "limit": args.limit,
+                                       "filter": args.filter, "priority": args.priority},
+                    Out(True))
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return EXIT_OK
+    for line in result.get("lines", []):
+        print(line)
+    if result.get("has_crash"):
+        print("\n!! crash signatures found", file=sys.stderr)
+    return EXIT_OK
+
+
+def cmd_record(args) -> int:
+    if args.action == "start":
+        run_op(args, "start_recording", {}, Out(args.json))
+        return EXIT_OK
+    sid = pick_session(args)
+    name = os.path.basename(args.output or f"recording-{int(time.time())}.mp4")
+    http = client(args)
+    payload = http.json("POST", f"/v1/sessions/{sid}/ops",
+                        body={"op": "stop_recording", "args": {"name": name}}, timeout=400)
+    blob = http.get_bytes(f"/v1/sessions/{sid}/artifacts/{urllib.parse.quote(name)}")
+    target = args.output or name
+    with open(target, "wb") as fh:
+        fh.write(blob)
+    if args.json:
+        print(json.dumps({"path": os.path.abspath(target), "bytes": len(blob),
+                          "result": payload.get("result")}, indent=2))
+    else:
+        print(f"recording saved to {os.path.abspath(target)} ({len(blob)} bytes)")
+    return EXIT_OK
+
+
+def cmd_install(args) -> int:
+    sid = pick_session(args)
+    http = client(args)
+    name = os.path.basename(args.path)
+    import urllib.request
+    url = f"{http.base_url}/v1/sessions/{sid}/artifacts/{urllib.parse.quote(name)}"
+    with open(args.path, "rb") as fh:
+        data = fh.read()
+    req = urllib.request.Request(url, data=data, method="POST", headers={
+        "Authorization": f"Bearer {http.token}",
+        "Content-Type": "application/octet-stream"})
+    with urllib.request.urlopen(req, timeout=900) as resp:
+        if resp.status not in (200, 201):
+            raise MobileLabError(f"upload failed: HTTP {resp.status}", code="upload_failed", status=502)
+        uploaded = json.loads(resp.read().decode() or "{}")
+    run_op(args, "install_app", {"path": uploaded.get("path") or name}, Out(args.json))
+    return EXIT_OK
+
+
+def dispatch(args) -> int:
+    out = Out(getattr(args, "json", False))
+    simple_ops = {
+        "tap": lambda a: ({"x": a.x, "y": a.y} if not a.ref else {"ref": a.ref,
+                                                                  "settle": a.settle}),
+        "swipe": lambda a: {"x1": a.x1, "y1": a.y1, "x2": a.x2, "y2": a.y2,
+                            "duration_ms": a.duration},
+        "scroll": lambda a: {"dy": a.dy, "dx": a.dx},
+        "type": lambda a: {"text": a.text},
+        "press": lambda a: {"key": a.key},
+        "rotate": lambda a: {"orientation": a.orientation},
+        "open": lambda a: {"url": a.url},
+        "launch": lambda a: {"bundle_id": a.bundle},
+        "terminate": lambda a: {"bundle_id": a.bundle},
+        "uninstall": lambda a: {"bundle_id": a.bundle},
+        "apps": lambda a: {},
+        "find": lambda a: {"text": a.text, "timeout": a.timeout},
+        "idle": lambda a: {"timeout": a.timeout},
+        "restart": lambda a: {},
+        "reset": lambda a: {},
+        "info": lambda a: {},
+    }
+    if args.command == "inspect":
+        return cmd_inspect(args)
+    payload = simple_ops[args.command](args)
+    run_op(args, args.command, payload, out)
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="mobilelab",
+                                     description="Remote mobile device sessions for humans and agents.")
+    parser.add_argument("--version", action="version", version=f"mobilelab {__version__}")
+    parser.add_argument("--server", help="daemon base URL (default: profile or MOBILELAB_URL)")
+    parser.add_argument("--token", help="bearer token (default: profile or MOBILELAB_TOKEN)")
+    parser.add_argument("--session", help="session id (default: the only ready session)")
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument("--timeout", type=float, default=120, help="request timeout seconds")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("connect", help="save a server URL + token")
+    p.add_argument("url")
+    p.add_argument("--token", required=True)
+    p.add_argument("--session")
+    p.set_defaults(func=cmd_connect)
+
+    p = sub.add_parser("disconnect", help="forget the saved server")
+    p.set_defaults(func=cmd_disconnect)
+
+    p = sub.add_parser("daemon", help="run the control plane (on the runner)")
+    p.add_argument("--bind", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8787)
+    p.add_argument("--root", default="./runs")
+    p.add_argument("--token")
+    p.add_argument("--tunnel", action="store_true")
+    p.add_argument("--verbose", action="store_true")
+    p.add_argument("--max-upload", type=int, default=512 * 1024 * 1024)
+    p.add_argument("--session-spec", help="JSON SessionConfig to create at startup")
+    p.set_defaults(func=cmd_daemon)
+
+    p = sub.add_parser("start", help="start a session")
+    p.add_argument("platform", choices=["ios", "android"])
+    p.add_argument("--device")
+    p.add_argument("--runtime")
+    p.add_argument("--api-level", type=int)
+    p.add_argument("--arch")
+    p.add_argument("--ttl", help="e.g. 30m, 3600")
+    p.add_argument("--idle", help="idle timeout, e.g. 10m")
+    p.add_argument("--fps", type=float, help="live stream frame cap")
+    p.add_argument("--codec", default=None)
+    p.add_argument("--app", help=".app (iOS) or .apk (Android) path on the runner")
+    p.add_argument("--bundle-id")
+    p.add_argument("--memory-mb", type=int)
+    p.add_argument("--recording", action="store_true")
+    p.add_argument("--wait", type=float, default=300, help="seconds to wait for ready (0 = return immediately)")
+    p.set_defaults(func=cmd_start)
+
+    p = sub.add_parser("sessions", help="list sessions")
+    p.set_defaults(func=cmd_sessions)
+
+    p = sub.add_parser("status", help="show one session")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("stop", help="stop a session")
+    p.set_defaults(func=cmd_stop)
+
+    p = sub.add_parser("devices", help="list devices known to the runner")
+    p.add_argument("--platform", default="ios", choices=["ios", "android"])
+    p.set_defaults(func=cmd_devices)
+
+    p = sub.add_parser("runtimes", help="list runtimes / system images")
+    p.add_argument("--platform", default="ios", choices=["ios", "android"])
+    p.set_defaults(func=cmd_runtimes)
+
+    p = sub.add_parser("capabilities", help="what can this device (or daemon) do")
+    p.add_argument("--platform", action="store_true", help="per-session device capabilities")
+    p.set_defaults(func=cmd_capabilities)
+
+    p = sub.add_parser("screenshot", help="download a screenshot")
+    p.add_argument("-o", "--output")
+    p.add_argument("--stdout", action="store_true")
+    p.set_defaults(func=cmd_screenshot)
+
+    p = sub.add_parser("tap", help="tap at pixel coordinates or an element ref")
+    p.add_argument("x", nargs="?", type=float)
+    p.add_argument("y", nargs="?", type=float)
+    p.add_argument("--ref")
+    p.add_argument("--settle", action="store_true")
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("swipe", help="swipe between two pixel points")
+    p.add_argument("x1", type=float); p.add_argument("y1", type=float)
+    p.add_argument("x2", type=float); p.add_argument("y2", type=float)
+    p.add_argument("--duration", type=int, default=400)
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("scroll", help="scroll at the screen centre (positive dy = down)")
+    p.add_argument("dy", type=float)
+    p.add_argument("--dx", type=float, default=0)
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("type", help="type text into the focused field")
+    p.add_argument("text")
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("press", help="press a hardware/named key")
+    p.add_argument("key")
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("rotate", help="rotate the device")
+    p.add_argument("orientation", nargs="?", default="portrait")
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("open", help="open a URL or deep link")
+    p.add_argument("url")
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("inspect", help="dump the UI tree")
+    p.set_defaults(func=cmd_inspect)
+
+    p = sub.add_parser("find", help="wait for an element to appear")
+    p.add_argument("text")
+    p.add_argument("--timeout", type=float, default=20)
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("idle", help="wait until the UI stops changing")
+    p.add_argument("--timeout", type=float, default=20)
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("install", help="upload and install an app")
+    p.add_argument("path")
+    p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser("launch", help="launch an app by bundle id")
+    p.add_argument("bundle")
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("terminate", help="terminate an app")
+    p.add_argument("bundle")
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("uninstall", help="uninstall an app")
+    p.add_argument("bundle")
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("apps", help="list installed apps")
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("logs", help="fetch device logs")
+    p.add_argument("--seconds", type=int, default=30)
+    p.add_argument("--limit", type=int, default=200)
+    p.add_argument("--filter")
+    p.add_argument("--priority", default="V")
+    p.set_defaults(func=cmd_logs)
+
+    p = sub.add_parser("record", help="start/stop a screen recording")
+    p.add_argument("action", choices=["start", "stop"])
+    p.add_argument("-o", "--output")
+    p.set_defaults(func=cmd_record)
+
+    p = sub.add_parser("restart", help="restart the device")
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("reset", help="wipe and reboot the device")
+    p.set_defaults(func=dispatch)
+
+    p = sub.add_parser("info", help="device information")
+    p.set_defaults(func=dispatch)
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except MobileLabError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps(exc.to_dict(), indent=2), file=sys.stderr)
+        else:
+            print(f"error: {exc.message}", file=sys.stderr)
+            if exc.detail:
+                print(json.dumps(exc.detail, indent=2)[:2000], file=sys.stderr)
+        return EXIT_MAP.get(exc.code, EXIT_GENERIC)
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# mobilelab — launcher for the zero-install Python package.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PYTHONPATH="${ROOT}/packages/mobilelab${PYTHONPATH:+:${PYTHONPATH}}"
+exec python3 -m mobilelab.cli "$@"

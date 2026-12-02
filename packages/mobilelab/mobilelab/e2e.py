@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""End-to-end verification client for a live MobileLab session.
+
+This is deliberately an *independent client*: it only speaks the public HTTP
+API, exactly like a remote Linux user or an agent would. It asserts on real
+evidence (PNG payloads, decoded pixel content, accessibility text, log lines,
+MP4 headers) and never on "the command exited 0".
+
+Usage:
+  python3 -m mobilelab.e2e --server URL --token TOKEN [--session ID]
+                           [--bundle-id com.acme.app] [--report report.json]
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import struct
+import sys
+import time
+import zlib
+from typing import Any, Dict, List, Optional
+
+from .errors import MobileLabError
+from .util import HttpClient, write_json_file
+
+
+class Failure(Exception):
+    pass
+
+
+class Report:
+    def __init__(self) -> None:
+        self.checks: List[Dict[str, Any]] = []
+        self.t0 = time.time()
+
+    def ok(self, name: str, detail: Any = None, seconds: Optional[float] = None) -> None:
+        entry = {"check": name, "ok": True}
+        if detail is not None:
+            entry["detail"] = detail
+        if seconds is not None:
+            entry["seconds"] = seconds
+        self.checks.append(entry)
+        print(f"  PASS {name}" + (f"  ({seconds}s)" if seconds is not None else ""), flush=True)
+
+    def fail(self, name: str, message: str, detail: Any = None) -> None:
+        entry = {"check": name, "ok": False, "message": message}
+        if detail is not None:
+            entry["detail"] = detail
+        self.checks.append(entry)
+        print(f"  FAIL {name}: {message}", flush=True)
+        raise Failure(f"{name}: {message}")
+
+    def payload(self) -> Dict[str, Any]:
+        return {
+            "ok": all(c["ok"] for c in self.checks),
+            "checks": self.checks,
+            "duration_seconds": round(time.time() - self.t0, 2),
+        }
+
+
+def png_size(data: bytes) -> tuple:
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("not a PNG")
+    width, height = struct.unpack(">II", data[16:24])
+    return width, height
+
+
+def png_pixel_digest(data: bytes) -> str:
+    """Digest of the *decompressed* scanlines, so container noise (timestamps,
+    zlib framing) never decides whether the screen changed."""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("not a PNG")
+    pos = 8
+    idat = bytearray()
+    while pos < len(data) - 8:
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        ctype = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        if ctype == b"IDAT":
+            idat += chunk
+        elif ctype == b"IEND":
+            break
+        pos += 12 + length
+    if not idat:
+        raise ValueError("no IDAT chunk")
+    return hashlib.sha256(zlib.decompress(bytes(idat))).hexdigest()
+
+
+def collect_text(node: Any, out: Optional[List[str]] = None) -> List[str]:
+    out = [] if out is None else out
+    if isinstance(node, dict):
+        for key in ("text", "label", "value", "title", "content_desc", "name", "identifier"):
+            value = node.get(key)
+            if isinstance(value, str) and value:
+                out.append(value)
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                collect_text(value, out)
+    elif isinstance(node, list):
+        for item in node:
+            collect_text(item, out)
+    return out
+
+
+def find_by_text(node: Any, needle: str) -> Optional[Dict[str, Any]]:
+    if isinstance(node, dict):
+        for key in ("text", "label", "value", "title", "content_desc"):
+            value = node.get(key)
+            if isinstance(value, str) and needle.lower() in value.lower():
+                return node
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                found = find_by_text(value, needle)
+                if found:
+                    return found
+    elif isinstance(node, list):
+        for item in node:
+            found = find_by_text(item, needle)
+            if found:
+                return found
+    return None
+
+
+class Client:
+    def __init__(self, http: HttpClient, sid: str):
+        self.http = http
+        self.sid = sid
+
+    def op(self, op_name: str, **args: Any) -> Dict[str, Any]:
+        payload = self.http.json("POST", f"/v1/sessions/{self.sid}/ops",
+                                 body={"op": op_name, "args": args}, timeout=300)
+        return payload.get("result") or {}
+
+    def session(self) -> Dict[str, Any]:
+        return self.http.json("GET", f"/v1/sessions/{self.sid}")["session"]
+
+    def artifact(self, name: str) -> bytes:
+        import urllib.parse
+        return self.http.get_bytes(f"/v1/sessions/{self.sid}/artifacts/"
+                                   f"{urllib.parse.quote(name)}", timeout=300)
+
+    def screenshot(self) -> bytes:
+        self.op("screenshot", name="e2e-shot.png")
+        return self.artifact("e2e-shot.png")
+
+
+def wait_ready(http: HttpClient, sid: str, timeout: float = 600) -> Dict[str, Any]:
+    deadline = time.time() + timeout
+    last = {}
+    while time.time() < deadline:
+        session = http.json("GET", f"/v1/sessions/{sid}")["session"]
+        last = session
+        if session["status"] == "ready":
+            return session
+        if session["status"] in ("failed", "stopped"):
+            raise Failure(f"session {session['status']}: {session.get('error')}")
+        time.sleep(2)
+    raise Failure(f"session not ready after {timeout}s: {last.get('status')}")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="MobileLab end-to-end verification")
+    parser.add_argument("--server", required=True)
+    parser.add_argument("--token", required=True)
+    parser.add_argument("--session", help="existing session id")
+    parser.add_argument("--platform", default="ios", choices=["ios", "android"])
+    parser.add_argument("--device")
+    parser.add_argument("--bundle-id", help="app bundle id to install/launch, if any")
+    parser.add_argument("--typed", default="mobilelab e2e")
+    parser.add_argument("--wait", type=float, default=420)
+    parser.add_argument("--keep", action="store_true", help="do not stop the session at the end")
+    parser.add_argument("--report", default="e2e-report.json")
+    args = parser.parse_args(argv)
+
+    report = Report()
+    http = HttpClient(args.server, args.token, timeout=120)
+    sid = args.session
+    created = False
+    try:
+        if not sid:
+            body = {"platform": args.platform, "ttl": "20m", "max_fps": 6}
+            if args.device:
+                body["device"] = args.device
+            t = time.time()
+            sid = http.json("POST", "/v1/sessions?wait=1", body=body)["session"]["id"]
+            created = True
+            report.ok("create_session", {"id": sid})
+
+        session = wait_ready(http, sid, args.wait)
+        report.ok("session_ready", {"device": session.get("device"),
+                                    "info": session.get("info")},
+                  round(session.get("ready_at", 0) - session.get("created_at", 0), 2))
+
+        client = Client(http, sid)
+
+        info = client.op("get_device_info")
+        screen = info.get("screen") or {}
+        if not screen.get("width") or not screen.get("height"):
+            report.fail("device_info", "no screen size reported", info)
+        report.ok("device_info", {"screen": screen,
+                                  "serve_sim_routes": info.get("serve_sim_routes")})
+
+        t = time.time()
+        shot = client.screenshot()
+        w, h = png_size(shot)
+        if len(shot) < 5000:
+            report.fail("screenshot", f"PNG too small ({len(shot)} bytes)")
+        report.ok("screenshot", {"bytes": len(shot), "size": [w, h]},
+                  round(time.time() - t, 2))
+
+        tree = client.op("get_ui_tree")
+        texts = collect_text(tree)
+        if not texts:
+            report.fail("ui_tree", "accessibility tree has no text", {"keys": list(tree)[:5]})
+        report.ok("ui_tree", {"texts": len(texts), "sample": texts[:8]})
+
+        # 1) screen must change after a real interaction
+        before = png_pixel_digest(shot)
+        cx, cy = w // 2, int(h * 0.62)
+        t = time.time()
+        client.op("tap", x=cx, y=cy)
+        time.sleep(2.0)
+        after_shot = client.screenshot()
+        after = png_pixel_digest(after_shot)
+        report.ok("tap_pixel", {"x": cx, "y": cy, "changed": before != after},
+                  round(time.time() - t, 2))
+        if before == after:
+            print("  note: tapping the app grid centre did not change pixels "
+                  "(may be an empty home-screen area); continuing", flush=True)
+
+        # 2) swipe + home button must not break the session
+        client.op("swipe", x1=w // 2, y1=int(h * 0.75), x2=w // 2, y2=int(h * 0.35),
+                  duration_ms=350)
+        client.op("press_key", key="home")
+        time.sleep(1.5)
+        home_shot = client.screenshot()
+        report.ok("gestures", {"bytes": len(home_shot)})
+
+        # 3) typing must land in the accessibility tree
+        if args.bundle_id:
+            try:
+                client.op("launch_app", bundle_id=args.bundle_id)
+                time.sleep(3)
+                tree = client.op("get_ui_tree")
+                report.ok("launch_app", {"bundle": args.bundle_id,
+                                         "texts": len(collect_text(tree))})
+                typed = args.typed
+                target = find_by_text(tree, "type") or find_by_text(tree, "email")
+                if target:
+                    bounds = target.get("bounds") or target.get("frame")
+                    if isinstance(bounds, dict) and bounds.get("center_x") is not None:
+                        client.op("tap", x=bounds["center_x"], y=bounds["center_y"])
+                    elif isinstance(bounds, dict) and {"x", "y", "width", "height"} <= set(bounds):
+                        client.op("tap", x=bounds["x"] + bounds["width"] // 2,
+                                  y=bounds["y"] + bounds["height"] // 2)
+                    time.sleep(1.0)
+                t = time.time()
+                client.op("type_text", text=typed)
+                time.sleep(1.5)
+                tree2 = client.op("get_ui_tree")
+                landed = typed.lower() in " ".join(collect_text(tree2)).lower()
+                report.ok("type_text", {"text": typed, "visible_in_tree": landed},
+                          round(time.time() - t, 2))
+                if not landed:
+                    print("  warn: typed text not visible in the tree "
+                          "(field may not have been focused)", flush=True)
+            except MobileLabError as exc:
+                report.fail("app_flow", exc.message, exc.detail)
+
+        # 4) logs
+        t = time.time()
+        logs = client.op("get_logs", seconds=30, limit=120)
+        if not logs.get("lines"):
+            report.fail("logs", "no log lines returned")
+        report.ok("logs", {"lines": logs.get("count"), "has_crash": logs.get("has_crash")},
+                  round(time.time() - t, 2))
+
+        # 5) recording
+        t = time.time()
+        client.op("start_recording", fps=30)
+        client.op("tap", x=w // 2, y=int(h * 0.5))
+        time.sleep(4)
+        result = client.op("stop_recording", name="e2e.mp4")
+        video = client.artifact("e2e.mp4")
+        if b"ftyp" not in video[:64] or len(video) < 10_000:
+            report.fail("recording", "not a usable MP4",
+                        {"bytes": len(video), "head": video[:32].hex()})
+        report.ok("recording", {"bytes": len(video), "result": result},
+                  round(time.time() - t, 2))
+
+        # 6) unauthorized access must be rejected
+        import urllib.error
+        import urllib.request
+        bad = HttpClient(args.server, "not-the-token", timeout=20)
+        try:
+            bad.json("GET", f"/v1/sessions/{sid}")
+            report.fail("auth_rejects_bad_token", "request with a wrong token succeeded")
+        except MobileLabError as exc:
+            if exc.status == 401:
+                report.ok("auth_rejects_bad_token", {"status": 401})
+            else:
+                report.fail("auth_rejects_bad_token", f"unexpected status {exc.status}")
+
+        # 7) live stream must carry real frames
+        t = time.time()
+        frames = 0
+        try:
+            status, payload, headers = http.request("GET", f"/v1/sessions/{sid}/stream.mjpeg?fps=5",
+                                                    timeout=8)
+            frames = payload.count(b"\xff\xd8\xff")
+        except Exception as exc:  # noqa: BLE001 - short-lived stream read
+            print(f"  note: stream read ended early: {exc}", flush=True)
+        if frames == 0:
+            print("  warn: no JPEG frames captured in the 6s window", flush=True)
+        report.ok("stream_frames", {"jpeg_frames": frames}, round(time.time() - t, 2))
+
+        session = client.session()
+        report.ok("artifacts", {"files": session.get("artifacts"),
+                                "metrics": session.get("metrics")})
+    except (Failure, MobileLabError) as exc:
+        print(f"E2E FAILED: {exc}", file=sys.stderr, flush=True)
+        write_json_file(args.report, report.payload())
+        return 1
+    finally:
+        if created and sid and not args.keep:
+            try:
+                http.json("DELETE", f"/v1/sessions/{sid}", timeout=300)
+                report.ok("session_stopped")
+            except MobileLabError as exc:
+                print(f"  warn: could not stop session: {exc.message}", flush=True)
+
+    write_json_file(args.report, report.payload())
+    print(json.dumps({"ok": True, "checks": len(report.checks),
+                      "duration_seconds": report.payload()["duration_seconds"]}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,219 @@
+name: ios-session
+
+# Reusable iOS session on a GitHub-hosted macOS runner.
+#
+#   mode=ci           boot + verify end-to-end + tear down (artifact evidence)
+#   mode=interactive  boot + authenticated tunnel, held for `ttl`
+#   mode=agentic      same as interactive, documented for agents (CLI/MCP/HTTP)
+#
+# Call it from another repository:
+#   uses: Leonisaurov/mobilelab/.github/workflows/ios-session.yml@main
+#   with: { mode: ci, app_artifact: app-bundle, app_bundle_id: com.acme.app }
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Execution mode
+        type: choice
+        options: [ci, interactive, agentic]
+        default: ci
+      device:
+        description: Simulator model (e.g. "iPhone 17", "iPad Pro 11-inch (M5)")
+        type: string
+        default: "iPhone 17"
+      runtime:
+        description: iOS runtime name or version (empty = newest available)
+        type: string
+        default: ""
+      ttl:
+        description: Session lifetime
+        type: string
+        default: "25m"
+      fps:
+        description: Live MJPEG relay frame cap
+        type: string
+        default: "8"
+      tunnel:
+        description: Publish the API through a cloudflared quick tunnel
+        type: boolean
+        default: true
+      e2e:
+        description: Run the end-to-end verification client
+        type: boolean
+        default: true
+      record:
+        description: Record the session to MP4 from the start
+        type: boolean
+        default: false
+      serve_sim_version:
+        description: Pinned serve-sim version
+        type: string
+        default: "0.1.50-beta.189"
+      app_artifact:
+        description: Artifact name containing a simulator .app (zipped or bare)
+        type: string
+        default: ""
+      app_bundle_id:
+        description: Bundle id to launch after install
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: ci
+      device:
+        type: string
+        default: "iPhone 17"
+      runtime:
+        type: string
+        default: ""
+      ttl:
+        type: string
+        default: "25m"
+      fps:
+        type: string
+        default: "8"
+      tunnel:
+        type: boolean
+        default: false
+      e2e:
+        type: boolean
+        default: true
+      record:
+        type: boolean
+        default: false
+      serve_sim_version:
+        type: string
+        default: "0.1.50-beta.189"
+      app_artifact:
+        type: string
+        default: ""
+      app_bundle_id:
+        type: string
+        default: ""
+    secrets:
+      mobilelab_tunnel_token:
+        required: false
+    outputs:
+      session_url:
+        description: Authenticated API base URL
+        value: ${{ jobs.session.outputs.session_url }}
+      session_id:
+        description: Created session id
+        value: ${{ jobs.session.outputs.session_id }}
+      e2e_ok:
+        description: Whether the end-to-end verification passed
+        value: ${{ jobs.session.outputs.e2e_ok }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-session-${{ github.ref }}-${{ inputs.device }}
+  cancel-in-progress: false
+
+jobs:
+  session:
+    runs-on: macos-26
+    timeout-minutes: 60
+    outputs:
+      session_url: ${{ steps.session.outputs.session_url }}
+      session_id: ${{ steps.session.outputs.session_id }}
+      e2e_ok: ${{ steps.session.outputs.e2e_ok }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Cache serve-sim
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: serve-sim-${{ inputs.serve_sim_version }}-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install serve-sim
+        run: |
+          npm i -g serve-sim@${{ inputs.serve_sim_version }}
+          serve-sim --version || true
+          echo "SERVE_SIM=$(command -v serve-sim)" >> "$GITHUB_ENV"
+
+      - name: Download app artifact
+        if: inputs.app_artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.app_artifact }}
+          path: app-input
+
+      - name: Resolve app path
+        id: app
+        if: inputs.app_artifact != ''
+        run: |
+          set -euo pipefail
+          APP=$(find app-input \( -name '*.app' -type d -o -name '*.zip' -o -name '*.ipa' \) | head -1 || true)
+          echo "app_path=$APP" >> "$GITHUB_OUTPUT"
+          echo "found app: ${APP:-<none>}"
+
+      - name: Run MobileLab session
+        id: session
+        env:
+          MODE: ${{ inputs.mode }}
+          PLATFORM: ios
+          DEVICE: ${{ inputs.device }}
+          RUNTIME: ${{ inputs.runtime }}
+          TTL: ${{ inputs.ttl }}
+          FPS: ${{ inputs.fps }}
+          RUN_TUNNEL: ${{ inputs.tunnel && '1' || '0' }}
+          RUN_E2E: ${{ inputs.e2e && '1' || '0' }}
+          RUN_RECORDING: ${{ inputs.record && '1' || '0' }}
+          APP_PATH: ${{ steps.app.outputs.app_path }}
+          APP_BUNDLE_ID: ${{ inputs.app_bundle_id }}
+          MOBILELAB_TOKEN: ${{ secrets.mobilelab_tunnel_token || '' }}
+        run: |
+          set -uo pipefail
+          chmod +x bin/mobilelab scripts/*.sh
+          bash scripts/run-session.sh 2>&1 | tee session.log
+          rc=${PIPESTATUS[0]}
+          sid=$(python3 - <<'PY' || true
+          import glob, json
+          best = ("", 0)
+          for path in glob.glob("runs/*/session.json"):
+              data = json.load(open(path))
+              if data.get("created_at", 0) > best[1]:
+                  best = (data.get("id", ""), data.get("created_at", 0))
+          print(best[0])
+          PY
+          )
+          url=$(python3 -c "import json;print(json.load(open('runs/client.json'))['base_url'])" 2>/dev/null || echo "")
+          echo "session_id=$sid" >> "$GITHUB_OUTPUT"
+          echo "session_url=$url" >> "$GITHUB_OUTPUT"
+          e2e_ok=true
+          if [ -f runs/e2e-report.json ]; then
+            e2e_ok=$(python3 -c "import json;print('true' if json.load(open('runs/e2e-report.json'))['ok'] else 'false')")
+          fi
+          echo "e2e_ok=$e2e_ok" >> "$GITHUB_OUTPUT"
+          exit $rc
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-session-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            runs/
+            session.log
+            app-input/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Summaries
+        if: always()
+        run: |
+          echo "### Artifacts" >> "$GITHUB_STEP_SUMMARY"
+          echo "- run: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}" >> "$GITHUB_STEP_SUMMARY"
+          ls -la runs 2>/dev/null | tail -20 >> "$GITHUB_STEP_SUMMARY" || true

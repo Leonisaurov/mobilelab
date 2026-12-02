@@ -707,6 +707,10 @@ class Daemon:
                     break
         except (BrokenPipeError, ConnectionResetError):
             pass
+        except Exception as exc:  # noqa: BLE001 - a stream must not die silently
+            session.metrics.setdefault("stream_errors", 0)
+            session.metrics["stream_errors"] += 1
+            self.log(f"stream relay error: {type(exc).__name__}: {exc}")
         finally:
             session.metrics["stream_clients"] = max(0, session.metrics["stream_clients"] - 1)
             handler.close_connection = True

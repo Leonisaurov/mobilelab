@@ -886,7 +886,7 @@ class IOSBackend(Backend):
                 yield data
         try:
             for jpeg in parse_mjpeg_stream(chunks()):
-                yield Frame(jpeg=jpeg, at=time.time())
+                yield Frame(payload=jpeg, at=time.time(), content_type="image/jpeg")
         finally:
             try:
                 resp.close()

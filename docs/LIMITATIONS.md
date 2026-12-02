@@ -69,6 +69,14 @@ Nothing here is a placeholder for something that secretly works.
 
 ## Infrastructure
 
+- **Cloudflare quick tunnels are rate-limited — per IP, including the relay's.**
+  Provisioning a *new* quick tunnel several times within an hour returns
+  `429 [10000] Tunnelstore request failed` from the runner's IP and, once that
+  budget is spent, from the relay's too. A relay moves the problem; it does not
+  remove it. For a durable endpoint either (a) open one inbound port on the relay
+  and terminate TLS there (nginx + Let's Encrypt), or (b) use a *named* Cloudflare
+  tunnel with its own token. Both are supported: `--public-origin` /
+  `--relay-public-origin` point the daemon at whatever front door you already run.
 - **Cloudflare quick tunnels are rate-limited.** Several runs in a few minutes
   yield `429 [10000] Tunnelstore request failed`. In `ci` mode the session
   continues on loopback and says so; interactive/agentic modes fail loudly.

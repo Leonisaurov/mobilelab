@@ -66,6 +66,12 @@ case "${RUN_TUNNEL:-1}" in
     : ;;
   ssh|relay)
     DAEMON_ARGS+=(--tunnel --tunnel-mode ssh)
+    # Cloudflare throttles quick-tunnel *provisioning* per IP, and the relay's IP
+    # gets throttled too if sessions are created back to back. CI still proves the
+    # device path on loopback; interactive/agentic modes must fail loudly instead.
+    if [ "${MODE:-ci}" = "ci" ] && [ "${TUNNEL_REQUIRED:-0}" != "1" ]; then
+      DAEMON_ARGS+=(--tunnel-optional)
+    fi
     ;;
   *)
     DAEMON_ARGS+=(--tunnel)

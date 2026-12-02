@@ -346,6 +346,14 @@ class IOSBackend(Backend):
         else:
             run(["xcrun", "simctl", "boot", udid], timeout=180)
         run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=300, check=True)
+        # The accessibility bridge (serve-sim /ax, /ax/snapshot) needs the
+        # Simulator GUI process; a purely headless boot renders frames and takes
+        # HID input but reports "Accessibility unavailable on this simulator".
+        # serve-sim's own CI does exactly this (`open -ga Simulator`) after boot.
+        if os.environ.get("MOBILELAB_SIMULATOR_GUI", "1") != "0":
+            proc = run(["open", "-ga", "Simulator"], timeout=60, check=False)
+            self.log(f"opened Simulator.app (rc={proc.returncode}) for accessibility")
+            time.sleep(3)
 
     def _device_state(self, udid: str) -> str:
         for dev in self.devices():
@@ -482,10 +490,29 @@ class IOSBackend(Backend):
                 "via": "simctl", "seconds": round(time.time() - started, 2)}
 
     def get_ui_tree(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        if self._routes.get("ax_snapshot"):
-            all_flag = "1" if params.get("all", True) else "0"
-            return self._get_json(f"{self.base}/ax/snapshot?all={all_flag}", timeout=90)
-        return self._get_json(f"{self.base}/ax", timeout=90)
+        attempts = int(params.get("attempts", 6))
+        last: Optional[MobileLabError] = None
+        for attempt in range(1, attempts + 1):
+            try:
+                if self._routes.get("ax_snapshot"):
+                    all_flag = "1" if params.get("all", True) else "0"
+                    return self._get_json(f"{self.base}/ax/snapshot?all={all_flag}", timeout=90)
+                return self._get_json(f"{self.base}/ax", timeout=90)
+            except MobileLabError as exc:
+                last = exc
+                if exc.status != 503:
+                    raise
+                # serve-sim answers 503 ax_unavailable while the bridge warms up
+                # (or when Simulator.app has not been opened yet).
+                if attempt < attempts:
+                    self.log(f"accessibility not ready (attempt {attempt}/{attempts}); retrying")
+                    time.sleep(3)
+        assert last is not None
+        raise DeviceError(
+            f"accessibility bridge unavailable after {attempts} attempts: {last.message}",
+            detail={"hint": "the simulator needs Simulator.app running "
+                            "(MOBILELAB_SIMULATOR_GUI=1) for the AX bridge",
+                    "serve_sim_routes": self.info.get("serve_sim_routes")}) from last
 
     def tap(self, params: Dict[str, Any]) -> Dict[str, Any]:
         ref = params.get("ref")

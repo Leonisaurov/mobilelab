@@ -371,6 +371,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         report.ok("artifacts", {"files": session.get("artifacts"),
                                 "metrics": session.get("metrics")})
     except (Failure, MobileLabError) as exc:
+        # Record it as a failed check too, so the report never claims ok=True
+        # just because the failure was raised rather than asserted.
+        if not report.checks or report.checks[-1]["ok"]:
+            report.checks.append({
+                "check": "unexpected_error", "ok": False,
+                "message": getattr(exc, "message", str(exc)),
+                "detail": getattr(exc, "detail", None),
+            })
         print(f"E2E FAILED: {exc}", file=sys.stderr, flush=True)
         write_json_file(args.report, report.payload())
         return 1

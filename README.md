@@ -68,6 +68,41 @@ run and paste the token: the panel shows the live device, forwards clicks as tap
 drags as swipes, keystrokes as typing, and has screenshot/record/logs/UI-tree
 tabs plus a capability list for the current session.
 
+## Using it from an agent
+
+Three entry points, pick the one the agent already speaks:
+
+**CLI** — anything with a shell. `mobilelab` returns JSON with `--json` and stable
+exit codes, so an agent can loop `inspect → tap → inspect` without parsing prose.
+
+**MCP** — an agent host that speaks Model Context Protocol over stdio. The server
+is a stateless bridge to the HTTP API, so it runs wherever the agent runs:
+
+```yaml
+mcp_servers:
+  mobilelab:
+    command: python3
+    args: ["-m", "mobilelab.mcp"]
+    env:
+      PYTHONPATH: "/path/to/mobilelab/packages/mobilelab"
+      MOBILELAB_URL: "https://mobilelab.dolci-vita.link"
+      MOBILELAB_TOKEN: "<control token>"
+    timeout: 300
+```
+
+It advertises 19 tools (`mobilelab_start_session`, `mobilelab_screenshot`,
+`mobilelab_ui_tree`, `mobilelab_tap`, `mobilelab_type_text`, …, `mobilelab_record`).
+Screenshots come back as MCP image content, not file paths, so a vision model can
+actually look at the device. Without `--server/--token` it falls back to
+`MOBILELAB_URL`/`MOBILELAB_TOKEN`, then to the CLI profile at
+`~/.config/mobilelab/profile.json` — so an agent that has run `mobilelab connect`
+needs no extra configuration.
+
+Verified on Hermes: `hermes mcp test mobilelab` connects in ~1.4 s and lists the
+19 tools; a `mobilelab_list_sessions` call returned the live device.
+
+**Browser** — the panel served by the daemon itself; see the quick start above.
+
 ## Using it from another repository
 
 The session workflows are `workflow_call`-able and take the device, runtime, TTL,

@@ -81,6 +81,28 @@ class AndroidBackend(Backend):
         self._serial_seen: List[str] = []
 
     # ── SDK plumbing ────────────────────────────────────────────────────────
+    def avd_home(self) -> str:
+        """One directory, given to every tool, so they cannot disagree.
+
+        ``avdmanager`` (cmdline-tools ≥ 9) resolves AVDs from
+        ``$ANDROID_AVD_HOME``, then ``$ANDROID_USER_HOME/avd``, then
+        ``~/.android/avd``; ``emulator`` has its own order. Passing both
+        variables explicitly to both is what makes them agree.
+        """
+        explicit = os.environ.get("MOBILELAB_AVD_HOME")
+        if explicit:
+            return explicit
+        return os.environ.get("ANDROID_AVD_HOME") or os.path.expanduser("~/.android/avd")
+
+    def _tool_env(self) -> Dict[str, str]:
+        home = self.avd_home()
+        return {
+            "ANDROID_SDK_ROOT": self.sdk,
+            "ANDROID_HOME": self.sdk,
+            "ANDROID_AVD_HOME": home,
+            "ANDROID_USER_HOME": os.path.dirname(home.rstrip("/")),
+        }
+
     @staticmethod
     def _resolve_sdk() -> str:
         for candidate in (os.environ.get("MOBILELAB_ANDROID_SDK"),
@@ -98,7 +120,7 @@ class AndroidBackend(Backend):
             binary = shutil.which("sdkmanager") or ""
         if not binary:
             raise EnvironmentBlocked("sdkmanager not found")
-        return run_text([binary, *args], timeout=timeout)
+        return run_text([binary, *args], timeout=timeout, env=self._tool_env())
 
     def _avdmanager(self, *args: str, timeout: float = 600) -> str:
         binary = os.path.join(self.sdk, "cmdline-tools", "latest", "bin", "avdmanager")
@@ -106,7 +128,7 @@ class AndroidBackend(Backend):
             binary = shutil.which("avdmanager") or ""
         if not binary:
             raise EnvironmentBlocked("avdmanager not found")
-        return run_text([binary, *args], timeout=timeout)
+        return run_text([binary, *args], timeout=timeout, env=self._tool_env())
 
     def check_kvm(self) -> Dict[str, Any]:
         present = os.path.exists("/dev/kvm")
@@ -217,10 +239,11 @@ class AndroidBackend(Backend):
         They only agree when both are given the same ANDROID_AVD_HOME (or neither
         is). This check turns a silent "Unknown AVD name" into a clear error.
         """
-        proc = run([self.emulator_bin, "-list-avds"], timeout=120, check=False)
+        proc = run([self.emulator_bin, "-list-avds"], timeout=120, check=False,
+                   env={**os.environ, **self._tool_env()})
         avds = (proc.stdout or b"").decode("utf-8", "replace").split()
         if self.avd_name not in avds:
-            avd_home = os.environ.get("ANDROID_AVD_HOME") or os.path.expanduser("~/.android/avd")
+            avd_home = self.avd_home()
             raise EnvironmentBlocked(
                 f"AVD {self.avd_name!r} is not visible to the emulator "
                 f"(ANDROID_AVD_HOME={avd_home}); emulator lists: {avds}",
@@ -253,7 +276,7 @@ class AndroidBackend(Backend):
         started = time.time()
         self.proc = subprocess.Popen(args, stdout=fh, stderr=subprocess.STDOUT,
                                      start_new_session=True,
-                                     env={**os.environ, "ANDROID_SDK_ROOT": self.sdk})
+                                     env={**os.environ, **self._tool_env()})
         self.serial = f"emulator-{port}"
         self._wait_boot(timeout=float(os.environ.get("MOBILELAB_BOOT_TIMEOUT", 420)))
         self._boot_seconds = round(time.time() - started, 2)

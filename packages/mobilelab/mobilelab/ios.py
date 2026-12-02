@@ -65,6 +65,18 @@ KEY_USAGES = {
     "up": 0x52,
 }
 
+#: Model tier when several devices share a number: the plain model wins.
+_DEVICE_TIERS = {"pro max": 4, "pro": 3, "plus": 2, "mini": 1}
+
+
+def _device_rank(name: str) -> Tuple[int, int]:
+    """Rank a simulator model: newest number first, plain model before variants."""
+    match = re.search(r"(\d+)", name)
+    number = int(match.group(1)) if match else 0
+    lowered = name.lower()
+    tier = max((value for key, value in _DEVICE_TIERS.items() if key in lowered), default=0)
+    return (number, -tier)
+
 BUTTON_ALIASES = {
     "home": "home",
     "lock": "power",
@@ -169,6 +181,9 @@ class IOSBackend(Backend):
                 "version": rt.get("version"),
                 "available": bool(rt.get("isAvailable")),
                 "platform": "ios",
+                # simctl lists which device types this runtime can actually run;
+                # creating anything else fails with "403 Incompatible device".
+                "supported_device_types": rt.get("supportedDeviceTypes") or [],
             })
         return sorted(out, key=lambda r: [int(p) for p in re.findall(r"\d+", r["version"] or "0")])
 
@@ -208,19 +223,39 @@ class IOSBackend(Backend):
         raise NotFound(f"iOS runtime {want!r} not available; have "
                        + ", ".join(r["name"] for r in runtimes))
 
-    def _pick_device_type(self) -> Dict[str, Any]:
+    def _pick_device_type(self, runtime: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Newest model of the requested family that this runtime can create.
+
+        Sorting model names alphabetically picks "iPhone Xʀ" over "iPhone 17", and
+        simctl then refuses it with "403 Incompatible device". Rank by the model
+        number instead, and prefer the plain model over Pro/Max/mini variants.
+        """
         types = self.device_types()
+        supported = set(runtime.get("supported_device_types") or []) if runtime else set()
+
+        def usable(t: Dict[str, Any]) -> bool:
+            return not supported or t["id"] in supported
+
         want = (self.cfg.device or "iPhone").strip()
-        for t in types:
-            if t["name"] == want:
-                return t
-        if want.lower().startswith(("iphone", "ipad")):
-            # e.g. "iPhone" or "iPad" → newest model of that family that exists
-            fam = [t for t in types if t["name"].lower().startswith(want.lower())]
-            if fam:
-                return sorted(fam, key=lambda t: t["name"])[-1]
-        raise NotFound(f"no simulator device type matching {want!r}; "
-                       f"examples: " + ", ".join(t["name"] for t in types[:5]))
+        exact = next((t for t in types if t["name"] == want), None)
+        if exact and usable(exact):
+            return exact
+        if not want.lower().startswith(("iphone", "ipad")):
+            raise NotFound(f"no simulator device type matching {want!r}; "
+                           f"examples: " + ", ".join(t["name"] for t in types[:5]))
+        family = [t for t in types if t["name"].lower().startswith(want.lower()) and usable(t)]
+        if not family and supported:
+            # the exact model cannot run on this runtime: take the closest one that can
+            base = "ipad" if want.lower().startswith("ipad") else "iphone"
+            family = [t for t in types if t["name"].lower().startswith(base) and usable(t)]
+        if not family and not supported:
+            family = [t for t in types if t["name"].lower().startswith(want.lower())]
+        if not family:
+            raise NotFound(f"no simulator device type matching {want!r} on this runtime")
+        chosen = max(family, key=lambda t: _device_rank(t["name"]))
+        if exact and chosen["id"] != exact["id"]:
+            self.log(f"{want} is not supported by this runtime; using {chosen['name']}")
+        return chosen
 
     def _find_or_create_device(self, runtime: Dict[str, Any], dtype: Dict[str, Any]) -> str:
         wanted_state = "Booted"
@@ -349,7 +384,7 @@ class IOSBackend(Backend):
         if shutil.which("xcrun") is None:
             raise EnvironmentBlocked("xcrun not found: iOS needs a macOS runner")
         runtime = self._pick_runtime()
-        dtype = self._pick_device_type()
+        dtype = self._pick_device_type(runtime)
         self.log(f"runtime={runtime['name']} device_type={dtype['name']}")
         udid = self._find_or_create_device(runtime, dtype)
         self.device_id = udid

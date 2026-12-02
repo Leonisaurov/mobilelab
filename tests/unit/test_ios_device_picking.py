@@ -45,6 +45,15 @@ class PickDeviceTypeTests(unittest.TestCase):
         chosen = bare_backend()._pick_device_type(runtime)
         self.assertEqual(chosen["name"], "iPhone 16")
 
+    def test_runtime_support_accepts_the_object_shape_simctl_returns(self):
+        """simctl emits [{"identifier": ...}], not ["..."]; both must work."""
+        runtime = {"supported_device_types": [
+            {"identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16",
+             "name": "iPhone 16"},
+        ]}
+        chosen = bare_backend()._pick_device_type(runtime)
+        self.assertEqual(chosen["name"], "iPhone 16")
+
     def test_exact_request_is_honoured_when_supported(self):
         chosen = bare_backend("iPhone 16 Pro")._pick_device_type()
         self.assertEqual(chosen["name"], "iPhone 16 Pro")

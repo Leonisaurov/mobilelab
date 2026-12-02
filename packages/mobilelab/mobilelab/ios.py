@@ -183,7 +183,11 @@ class IOSBackend(Backend):
                 "platform": "ios",
                 # simctl lists which device types this runtime can actually run;
                 # creating anything else fails with "403 Incompatible device".
-                "supported_device_types": rt.get("supportedDeviceTypes") or [],
+                # The entries are objects ({"identifier": ...}), not strings.
+                "supported_device_types": [
+                    d.get("identifier") if isinstance(d, dict) else d
+                    for d in (rt.get("supportedDeviceTypes") or [])
+                ],
             })
         return sorted(out, key=lambda r: [int(p) for p in re.findall(r"\d+", r["version"] or "0")])
 
@@ -231,7 +235,11 @@ class IOSBackend(Backend):
         number instead, and prefer the plain model over Pro/Max/mini variants.
         """
         types = self.device_types()
-        supported = set(runtime.get("supported_device_types") or []) if runtime else set()
+        raw_supported = (runtime.get("supported_device_types") or []) if runtime else []
+        supported = {
+            (item.get("identifier") if isinstance(item, dict) else item)
+            for item in raw_supported
+        } - {None}
 
         def usable(t: Dict[str, Any]) -> bool:
             return not supported or t["id"] in supported

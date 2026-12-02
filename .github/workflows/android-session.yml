@@ -71,6 +71,15 @@ on:
       app_bundle_id:
         type: string
         default: ""
+      source_repository:
+        type: string
+        default: "Leonisaurov/mobilelab"
+      source_ref:
+        type: string
+        default: ""      # empty = the ref this run was dispatched from
+    secrets:
+      MOBILELAB_RELAY_KEY:
+        required: false
     outputs:
       session_url:
         value: ${{ jobs.session.outputs.session_url }}
@@ -97,6 +106,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          repository: ${{ inputs.source_repository || 'Leonisaurov/mobilelab' }}
+          ref: ${{ inputs.source_ref || github.ref_name }}
           persist-credentials: false
 
       # GitHub-hosted Ubuntu runners expose /dev/kvm but not to the runner user;

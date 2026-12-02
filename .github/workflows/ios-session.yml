@@ -113,8 +113,24 @@ on:
       runner:
         type: string
         default: "macos-26"
+      publish_connection:
+        type: boolean
+        default: false
+      # When called from another repository, `github.repository` is the CALLER's,
+      # so checkout would clone the wrong repo and find no bin/mobilelab. These
+      # say where the code actually lives; forks override them.
+      source_repository:
+        type: string
+        default: "Leonisaurov/mobilelab"
+      source_ref:
+        type: string
+        default: ""      # empty = the ref this run was dispatched from
     secrets:
       mobilelab_tunnel_token:
+        required: false
+      # Used only when tunnel=ssh. Undeclared secrets are silently empty in a
+      # reusable workflow, which failed later with a confusing "not set" error.
+      MOBILELAB_RELAY_KEY:
         required: false
     outputs:
       session_url:
@@ -145,6 +161,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          repository: ${{ inputs.source_repository || 'Leonisaurov/mobilelab' }}
+          ref: ${{ inputs.source_ref || github.ref_name }}
           persist-credentials: false
 
       - uses: actions/setup-node@v4

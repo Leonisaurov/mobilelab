@@ -223,6 +223,10 @@ except Exception: pass'
   sleep 5
 done
 
+# A fact other jobs can wait on. Guessing readiness from a partial JSON file cost
+# e2e-remote 20 minutes of waiting for a string that never appears.
+printf 'ready %s\n' "$(date -u +%FT%TZ)" > "$RUNS_DIR/ready"
+
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
     echo "## MobileLab session"

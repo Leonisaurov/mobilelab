@@ -23,6 +23,10 @@ on:
         description: How long the session stays up
         type: string
         default: "14m"
+      runner:
+        description: macOS label for the session job
+        type: string
+        default: "macos-26"
 
 permissions:
   contents: read
@@ -30,7 +34,7 @@ permissions:
 
 jobs:
   session:
-    runs-on: ${{ inputs.platform == 'ios' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: ${{ inputs.platform == 'ios' && (inputs.runner || 'macos-26') || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -99,28 +103,30 @@ jobs:
           echo $! > session.pid
           echo "session runner pid $(cat session.pid)"
 
-      - name: Wait for the session to publish a tunnel
+      - name: Wait for the device to be ready
         id: ready
         run: |
           set -euo pipefail
-          for i in $(seq 1 150); do
-            if [ -f runs/client.json ]; then
-              sid=$(python3 -c "
-          import json
-          print(json.load(open('runs/client.json')).get('session', ''))" 2>/dev/null || true)
-              if grep -q '"status": "ready"' runs/start.json 2>/dev/null; then
-                echo "session ready after ${i}0s"
-                break
-              fi
+          # runs/client.json appears as soon as the daemon is up — before any
+          # device exists. The script touches runs/ready only after the session
+          # answers "ready", so wait for that instead of grepping a file that is
+          # written once at creation and never changes.
+          for i in $(seq 1 120); do
+            if [ -f runs/ready ]; then
+              echo "device ready after ${i}0s ($(cat runs/ready))"
+              break
+            fi
+            if [ -f runs/session.log ] && grep -q "session ended as" runs/session.log; then
+              echo "::error::the session failed before becoming ready"
+              tail -30 runs/session.log
+              exit 1
             fi
             sleep 10
           done
+          test -f runs/ready || { echo "::error::device not ready after 20 min"; tail -40 session.log; exit 1; }
           python3 - <<'PY'
-          import json, os, sys
-          try:
-              bundle = json.load(open("runs/client.json"))
-          except Exception as exc:
-              print(f"no connection bundle: {exc}"); sys.exit(1)
+          import json
+          bundle = json.load(open("runs/client.json"))
           print(f"url={bundle['base_url']}")
           PY
 

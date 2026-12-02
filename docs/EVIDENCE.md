@@ -6,6 +6,31 @@ this file.
 
 Repository: <https://github.com/Leonisaurov/mobilelab>
 
+### iOS — full cycle on an Intel runner (no fork, x86_64)
+
+Run [`46974556798`](https://github.com/Leonisaurov/mobilelab/actions/runs/46974556798)
+(`ios-session.yml`, `mode=interactive`, `runner=macos-15-intel`, `demo_app=true`,
+`device=iPhone`) finished **success**:
+
+```
+session_id=e2a932d97fab
+  device: booting (1s) … device: ready (463s)      # boot 237.03 s, then install + launch
+== holding session for up to 1155s (mode=interactive) ==
+app_launch: {"launched": "com.mobilelab.demo", "pid": 10977, "output": "com.mobilelab.demo: 10977"}
+serve_sim_routes: avcc, ax_act, ax_snapshot, buffer, screenshot
+```
+
+This proves four things at once: serve-sim's published binaries run on x86_64
+without recompiling (no fork needed), the demo app builds with `swiftc` on that
+image, `install_app` works there, and `launch_app` returns a real pid — so the iOS
+install/launch path is verified on both architectures. It also exercises the
+device-ready polling: the old `start --wait 420` would have declared failure at
+420 s while the device was still installing.
+
+Not exercised by this run: the model fallback (Intel has iPhone 17 too, so the
+exact model was found) and the `launchctl` retry (simctl returned normally). Both
+are covered by unit tests.
+
 ## Verified end to end
 
 ### iOS — device, screen, tree, input, recording, auth
@@ -81,11 +106,11 @@ no artefacts) with MJPEG as the automatic fallback.
 
 | Claim | Why not |
 | --- | --- |
-| `launch_app` fix (retry + `launchctl`) | macOS jobs stopped being scheduled after this change |
-| `mobilelab up` from queue to ready device | same |
+| `mobilelab up` from queue to ready device | never observed end to end (steps verified individually) |
 | Android `screenrecord` after the `Popen` fix | no Android run since |
 | MCP server driven by a real agent | the server starts and speaks the protocol; no end-to-end agent run is recorded |
 | iOS typing of non-ASCII | pinned beta supports it via pasteboard; only ASCII was exercised |
+| `launchctl` fallback inside `launch_app` | the Intel run's launch returned normally, so the retry path did not fire |
 
 ## Infrastructure observations worth keeping
 

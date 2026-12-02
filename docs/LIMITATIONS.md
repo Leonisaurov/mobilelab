@@ -95,9 +95,10 @@ Nothing here is a placeholder for something that secretly works.
   Public repositories do not spend minutes, and the billing API agrees with that
   (187 macOS minutes in this repo, gross $11.59, net $0.00 — fully discounted), so
   looking at the quota is the wrong instinct here. macOS arm64 (`macos-26`,
-  `macos-15`) is the constrained pool; retry later, or keep sessions short so a
-  single allocation covers the work. A `macos-15-intel` fallback is not an option:
-  serve-sim ships an arm64 binary.
+  `macos-15`) is the constrained pool. Pass `-f runner=macos-15-intel` to use the
+  Intel pool instead: serve-sim's published binaries are universal, the image has
+  iOS 26.2 and iPhone 17, and a full session there was verified end to end
+  (run 46974556798). Expect a slower boot (~237 s vs ~150 s).
 - **Cloudflare quick tunnels are rate-limited — per IP, including the relay's.**
   Provisioning a *new* quick tunnel several times within an hour returns
   `429 [10000] Tunnelstore request failed` from the runner's IP and, once that

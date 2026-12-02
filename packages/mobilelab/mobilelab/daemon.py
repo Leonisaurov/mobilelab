@@ -491,7 +491,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if rest == "/thumb.jpg" and method == "GET":
             payload = d.thumbnail(session)
-            self._send(200, payload, "image/jpeg")
+            self._send(200, payload, "image/png")
             return
         if rest == "/artifacts":
             if method == "GET":
@@ -709,7 +709,10 @@ class Daemon:
             raise Conflict(f"session is {session.status}")
         result = getattr(backend, "screenshot")({"name": "thumb.png"})
         with open(result["path"], "rb") as fh:
-            return fh.read()
+            payload = fh.read()
+        if not payload.startswith(b"\x89PNG"):
+            raise Conflict("thumbnail capture did not return a PNG")
+        return payload
 
     # ── connection info ─────────────────────────────────────────────────────
     def connection_info(self) -> Dict[str, Any]:

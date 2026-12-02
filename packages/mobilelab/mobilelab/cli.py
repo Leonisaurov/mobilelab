@@ -210,26 +210,44 @@ def cmd_daemon(args) -> int:
     mask(daemon.token)
     daemon.log(f"token: {'*' * 12} (masked)")
     tunnel = None
+    public_url = None
     if args.tunnel:
         base = f"http://{args.bind}:{args.port}"
         tunnel = Tunnel(args.port, daemon.log)
-        public = tunnel.start()
-        daemon.tunnel = tunnel
-        daemon.public_origin = public
+        try:
+            public_url = tunnel.start()
+            daemon.tunnel = tunnel
+            daemon.public_origin = public_url
+        except MobileLabError as exc:
+            if not args.tunnel_optional:
+                raise
+            daemon.log(f"WARNING: tunnel unavailable ({exc.message}); "
+                       f"continuing on loopback only — remote access is NOT verified")
+            try:
+                tunnel.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            tunnel = None
+            public_url = None
+    if public_url:
         write_step_summary(
             "\n### MobileLab daemon\n\n"
-            f"- API: `{public}`\n"
+            f"- API: `{public_url}`\n"
             f"- Token: `{daemon.token}`\n"
-            f"- Viewer: `{public}/#token={daemon.token}`\n")
-        bundle = {"base_url": public, "token": daemon.token,
-                  "created_at": time.time()}
-        write_json_file(os.path.join(daemon.root, "connection.json"), bundle)
-        daemon.log(f"connection bundle written to {os.path.join(daemon.root, 'connection.json')}")
+            f"- Viewer: `{public_url}/#token={daemon.token}`\n")
     else:
         write_step_summary(
             "\n### MobileLab daemon\n\n"
             f"- API: `http://{args.bind}:{args.port}` (loopback only)\n"
             f"- Token: `{daemon.token}`\n")
+    if public_url:
+        bundle = {"base_url": public_url, "token": daemon.token,
+                  "created_at": time.time(), "transport": "cloudflared-quick-tunnel"}
+    else:
+        bundle = {"base_url": f"http://{args.bind}:{args.port}", "token": daemon.token,
+                  "created_at": time.time(), "transport": "loopback"}
+    write_json_file(os.path.join(daemon.root, "connection.json"), bundle)
+    daemon.log(f"connection bundle written to {os.path.join(daemon.root, 'connection.json')}")
     if args.session_spec:
         spec = json.loads(args.session_spec)
         daemon.manager.create(spec)
@@ -513,6 +531,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=8787)
     p.add_argument("--root", default="./runs")
     p.add_argument("--tunnel", action="store_true")
+    p.add_argument("--tunnel-optional", action="store_true",
+                   help="continue on loopback if the tunnel cannot start")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--max-upload", type=int, default=512 * 1024 * 1024)
     p.add_argument("--session-spec", help="JSON SessionConfig to create at startup")

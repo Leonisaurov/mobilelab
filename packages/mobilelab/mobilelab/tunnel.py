@@ -99,16 +99,36 @@ class Tunnel:
 
     # ── lifecycle ───────────────────────────────────────────────────────────
     def start(self, timeout: float = 90.0) -> str:
+        last_error = None
+        for attempt in (1, 2):
+            try:
+                return self._start_once(timeout)
+            except MobileLabError as exc:
+                last_error = exc
+                self.log(f"tunnel attempt {attempt} failed: {exc.message}")
+                self.stop()
+                self.public_url = None
+                self._error = None
+                if attempt == 1:
+                    time.sleep(5)
+        assert last_error is not None
+        raise last_error
+
+    def _start_once(self, timeout: float) -> str:
         binary = self.ensure_binary()
         cmd = [binary, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.local_port}"]
         self.log(f"starting tunnel: {' '.join(cmd)}")
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, bufsize=1, start_new_session=True)
         ready = threading.Event()
+        recent: list = []
 
         def pump() -> None:
             assert self.proc and self.proc.stdout
             for line in self.proc.stdout:
+                line = line.rstrip()
+                recent.append(line)
+                del recent[:-40]
                 match = URL_RE.search(line)
                 if match and not self.public_url:
                     self.public_url = match.group(0)
@@ -116,13 +136,15 @@ class Tunnel:
                     ready.set()
                 if "failed" in line.lower() and "error" in line.lower():
                     self._error = line.strip()[:500]
+                if os.environ.get("MOBILELAB_TUNNEL_DEBUG"):
+                    self.log(f"[cloudflared] {line}")
         self._thread = threading.Thread(target=pump, name="tunnel-log", daemon=True)
         self._thread.start()
         if not ready.wait(timeout):
-            self.stop()
-            detail = self._error or "no *.trycloudflare.com URL in output"
+            detail = self._error or " / ".join(recent[-4:]) or "no output"
             raise MobileLabError(f"cloudflared tunnel did not come up: {detail}",
-                                 code="tunnel_failed", status=503)
+                                 code="tunnel_failed", status=503,
+                                 detail={"output": recent[-20:]})
         return self.public_url or ""
 
     def stop(self) -> None:

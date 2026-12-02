@@ -31,8 +31,8 @@ mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
   --java "$OUT/gen" \
   --min-sdk-version 24 --target-sdk-version 35
 
-# 2. compile against android.jar
-javac -source 11 -target 11 -nowarn \
+# 2. compile against android.jar (Java 8 bytecode: d8 desugars for API 24+)
+javac -source 1.8 -target 1.8 -nowarn \
   -bootclasspath "$ANDROID_JAR" \
   -d "$OUT/classes" \
   $(find "$SRC/src" "$OUT/gen" -name '*.java')

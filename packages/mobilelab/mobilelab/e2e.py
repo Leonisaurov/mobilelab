@@ -105,6 +105,24 @@ def collect_text(node: Any, out: Optional[List[str]] = None) -> List[str]:
     return out
 
 
+def center_of(node: Dict[str, Any]) -> Optional[tuple]:
+    """Best-effort centre of an accessibility node, across both tree shapes."""
+    if not isinstance(node, dict):
+        return None
+    for key in ("bounds", "frame", "rect"):
+        box = node.get(key)
+        if not isinstance(box, dict):
+            continue
+        if box.get("center_x") is not None and box.get("center_y") is not None:
+            return int(box["center_x"]), int(box["center_y"])
+        if {"x", "y", "width", "height"} <= set(box):
+            return int(box["x"]) + int(box["width"]) // 2, int(box["y"]) + int(box["height"]) // 2
+    for key in ("centerX", "cx"):
+        if key in node:
+            return int(node[key]), int(node.get("centerY") or node.get("cy") or 0)
+    return None
+
+
 def find_by_text(node: Any, needle: str) -> Optional[Dict[str, Any]]:
     if isinstance(node, dict):
         for key in ("text", "label", "value", "title", "content_desc"):
@@ -248,25 +266,57 @@ def main(argv: Optional[List[str]] = None) -> int:
                 report.ok("launch_app", {"bundle": args.bundle_id,
                                          "texts": len(collect_text(tree))})
                 typed = args.typed
-                target = find_by_text(tree, "type") or find_by_text(tree, "email")
+                target = (find_by_text(tree, "type here") or find_by_text(tree, "input")
+                          or find_by_text(tree, "type"))
+                focused = None
                 if target:
-                    bounds = target.get("bounds") or target.get("frame")
-                    if isinstance(bounds, dict) and bounds.get("center_x") is not None:
-                        client.op("tap", x=bounds["center_x"], y=bounds["center_y"])
-                    elif isinstance(bounds, dict) and {"x", "y", "width", "height"} <= set(bounds):
-                        client.op("tap", x=bounds["x"] + bounds["width"] // 2,
-                                  y=bounds["y"] + bounds["height"] // 2)
-                    time.sleep(1.0)
+                    # prefer a semantic ref (iOS serve-sim @eN) over coordinates
+                    if target.get("ref"):
+                        try:
+                            client.op("tap", ref=target["ref"])
+                            focused = "ref"
+                        except MobileLabError as exc:
+                            print(f"  note: ref tap failed ({exc.message}); using bounds", flush=True)
+                    if not focused:
+                        point = center_of(target)
+                        if point:
+                            client.op("tap", x=point[0], y=point[1])
+                            focused = "bounds"
+                    time.sleep(1.2)
                 t = time.time()
                 client.op("type_text", text=typed)
-                time.sleep(1.5)
+                time.sleep(2.0)
                 tree2 = client.op("get_ui_tree")
                 landed = typed.lower() in " ".join(collect_text(tree2)).lower()
-                report.ok("type_text", {"text": typed, "visible_in_tree": landed},
+                report.ok("type_text", {"text": typed, "focused_by": focused,
+                                        "visible_in_tree": landed},
                           round(time.time() - t, 2))
                 if not landed:
-                    print("  warn: typed text not visible in the tree "
-                          "(field may not have been focused)", flush=True)
+                    report.fail("type_text_visible",
+                                "typed text did not appear in the UI tree")
+
+                # navigation: tap a control whose label says 'next'/'second'
+                nav = (find_by_text(tree2, "next") or find_by_text(tree2, "second")
+                       or find_by_text(tree2, "forward"))
+                if nav:
+                    point = center_of(nav)
+                    if nav.get("ref"):
+                        try:
+                            client.op("tap", ref=nav["ref"])
+                        except MobileLabError:
+                            if point:
+                                client.op("tap", x=point[0], y=point[1])
+                    elif point:
+                        client.op("tap", x=point[0], y=point[1])
+                    time.sleep(2.0)
+                    tree3 = client.op("get_ui_tree")
+                    texts3 = " ".join(collect_text(tree3)).lower()
+                    navigated = any(word in texts3 for word in ("second", "screen 2", "detail"))
+                    report.ok("navigation", {"moved": navigated,
+                                             "texts": collect_text(tree3)[:6]})
+                    if not navigated:
+                        print("  warn: no expected text after navigation tap", flush=True)
+                    client.op("press_key", key="back" if args.platform == "android" else "home")
             except MobileLabError as exc:
                 report.fail("app_flow", exc.message, exc.detail)
 

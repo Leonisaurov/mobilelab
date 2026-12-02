@@ -63,6 +63,11 @@ echo "== starting daemon (mode=$MODE platform=$PLATFORM) =="
 DAEMON_ARGS=(daemon --port "$PORT" --root "$RUNS_DIR" --token "$TOKEN" --verbose)
 if [ "$RUN_TUNNEL" = "1" ]; then
   DAEMON_ARGS+=(--tunnel)
+  # In CI mode a public URL is a bonus (it is proven by e2e-remote.yml); in
+  # interactive/agentic mode it is the point, so only ci may continue without it.
+  if [ "${MODE:-ci}" = "ci" ] && [ "${TUNNEL_REQUIRED:-0}" != "1" ]; then
+    DAEMON_ARGS+=(--tunnel-optional)
+  fi
 fi
 ( cd "$ROOT" && "${ML[@]}" "${DAEMON_ARGS[@]}" >"$RUNS_DIR/daemon.out" 2>&1 ) &
 DAEMON_PID=$!

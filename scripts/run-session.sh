@@ -265,6 +265,7 @@ PY
   [ "$HOLD_SECONDS" -lt 30 ] && HOLD_SECONDS=30
   echo "== holding session for up to ${HOLD_SECONDS}s (mode=$MODE) =="
   end=$(( $(date +%s) + HOLD_SECONDS ))
+  misses=0
   while [ "$(date +%s)" -lt "$end" ]; do
     status="$( cd "$ROOT" && "${ML[@]}" --server "$SERVER_URL" --token "$TOKEN" \
       status --session "$SESSION_ID" --json 2>/dev/null \
@@ -273,7 +274,21 @@ try:
     print(json.load(sys.stdin)["session"]["status"])
 except Exception:
     print("unknown")' )"
-    if [ "$status" != "ready" ]; then
+    # One failed poll is not a dead session: a stream client, a GC pause or a
+    # dropped packet all look like "unknown" for a moment. Only three misses in
+    # a row mean the session is really gone.
+    if [ "$status" = "ready" ]; then
+      misses=0
+    elif [ "$status" = "unknown" ]; then
+      misses=$((misses + 1))
+      echo "poll failed (${misses}/3)"
+      if [ "$misses" -lt 3 ]; then
+        sleep 20
+        continue
+      fi
+      echo "lost contact with the session; ending hold"
+      break
+    else
       echo "session is $status; ending hold"
       break
     fi

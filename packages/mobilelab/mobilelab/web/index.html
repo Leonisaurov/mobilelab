@@ -32,7 +32,10 @@
         <button id="zoom-fit" class="btn btn-ghost" title="Fit to window">Fit</button>
         <button id="zoom-1" class="btn btn-ghost" title="Actual pixels">1:1</button>
       </div>
-      <span id="tap-info" class="meta"></span>
+      <div class="stage-right">
+        <span id="tap-info" class="meta"></span>
+        <span class="meta hint-keys">keys go to the device · ⌘/Ctrl + wheel or pinch to zoom · double-click toggles fit</span>
+      </div>
     </div>
 
     <div class="screen-viewport" id="viewport">
@@ -90,10 +93,11 @@
 
       <div class="card">
         <h4>Stream</h4>
-        <label class="slider">Frames per second <output id="fps-out">8</output>
-          <input id="fps" type="range" min="1" max="15" step="1" value="8">
+        <label class="slider">Frame ceiling <output id="fps-out">15</output>
+          <input id="fps" type="range" min="1" max="24" step="1" value="15">
         </label>
-        <p class="hint">Lower fps means less bandwidth. The device itself is not affected.</p>
+        <p class="hint">Unchanged frames are never sent, so the ceiling costs nothing
+          while the screen is still — raise it for fluid animation.</p>
       </div>
 
       <div class="card">

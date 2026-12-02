@@ -46,6 +46,25 @@ HID = {  # USB HID keyboard usages needed for modifiers + clipboard paste
     "ctrl": 0xE0,
 }
 
+#: Plain keyboard usages (HID usage page 0x07) that the simulator accepts through
+#: the same HID channel as the clipboard paste — this is what makes typing a key
+#: like Return or Backspace possible on a device whose `press_key` only knows the
+#: hardware buttons.
+KEY_USAGES = {
+    "enter": 0x28,
+    "return": 0x28,
+    "escape": 0x29,
+    "esc": 0x29,
+    "backspace": 0x2A,
+    "delete": 0x4C,
+    "tab": 0x2B,
+    "space": 0x2C,
+    "right": 0x4F,
+    "left": 0x50,
+    "down": 0x51,
+    "up": 0x52,
+}
+
 BUTTON_ALIASES = {
     "home": "home",
     "lock": "power",
@@ -87,7 +106,8 @@ class IOSBackend(Backend):
         "swipe": None,
         "scroll": "discrete scroll-wheel steps via the simulator HID channel",
         "type_text": "stages the guest pasteboard, then sends Cmd+V (any Unicode)",
-        "press_key": "home / lock / volume / siri only; arbitrary keys unsupported",
+        "press_key": "hardware buttons plus HID keyboard usages "
+                      "(enter, escape, backspace, tab, space, arrows)",
         "rotate": None,
         "install_app": "simulator .app bundles (or a .zip containing one); not device IPAs",
         "uninstall_app": None,
@@ -615,12 +635,19 @@ class IOSBackend(Backend):
     def press_key(self, params: Dict[str, Any]) -> Dict[str, Any]:
         name = str(params.get("key", "home")).strip().lower()
         button = BUTTON_ALIASES.get(name)
-        if not button:
-            raise UnsupportedOperation("press_key", "ios",
-                                       f"key {name!r} is not mapped; supported: "
-                                       + ", ".join(sorted(BUTTON_ALIASES)))
-        self._hid(TAG_BUTTON, {"button": button})
-        return {"pressed": name}
+        if button:
+            self._hid(TAG_BUTTON, {"button": button})
+            return {"pressed": name, "via": "hardware button"}
+        usage = KEY_USAGES.get(name)
+        if usage is None:
+            raise UnsupportedOperation(
+                "press_key", "ios",
+                f"key {name!r} is not mapped; supported: "
+                + ", ".join(sorted(set(BUTTON_ALIASES) | set(KEY_USAGES))))
+        self._hid(TAG_KEY, {"type": "down", "usage": usage})
+        time.sleep(0.02)
+        self._hid(TAG_KEY, {"type": "up", "usage": usage})
+        return {"pressed": name, "via": "hid keyboard", "usage": usage}
 
     def rotate(self, params: Dict[str, Any]) -> Dict[str, Any]:
         want = str(params.get("orientation", "portrait")).strip().lower()

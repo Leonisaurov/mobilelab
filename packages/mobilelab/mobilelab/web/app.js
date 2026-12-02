@@ -11,7 +11,18 @@
 //      silent click is indistinguishable from a broken device.
 
 const $ = (sel) => document.querySelector(sel);
-const state = { session: null, fps: 8, zoom: "fit", timer: null, recording: false, natural: { w: 0, h: 0 } };
+const state = {
+  session: null,
+  fps: 15,            // ceiling, not a guarantee: the server only sends frames that changed
+  zoom: "fit",
+  timer: null,
+  recording: false,
+  natural: { w: 0, h: 0 },
+  typed: "",          // keyboard buffer, flushed as one type_text call
+  typeTimer: null,
+  pointers: new Map(),
+  pinch: null,
+};
 
 // ── plumbing ───────────────────────────────────────────────────────────────
 async function api(method, path, body) {
@@ -97,6 +108,12 @@ function renderFacts(session) {
     ["screen", info.screen ? `${info.screen.width}×${info.screen.height}` : "—"],
     ["boot", info.boot_seconds ? `${info.boot_seconds}s` : "—"],
     ["ops", session.metrics ? `${session.metrics.ops} (${session.metrics.errors} errors)` : "—"],
+    ["frames", session.metrics
+      ? `${session.metrics.frames_served} sent · ${session.metrics.frames_skipped || 0} skipped`
+      : "—"],
+    ["traffic", session.metrics && session.metrics.bytes_served
+      ? `${(session.metrics.bytes_served / 1048576).toFixed(1)} MB`
+      : "—"],
     ["artifacts", String((session.artifacts || []).length)],
   ];
   if (info.serve_sim_routes) rows.push(["serve-sim", info.serve_sim_routes.join(", ")]);
@@ -215,6 +232,12 @@ function toDevice(evt) {
 
 let drag = null;
 
+function pinchDistance() {
+  const pts = [...state.pointers.values()];
+  if (pts.length < 2) return 0;
+  return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+}
+
 $("#screen").addEventListener("load", (evt) => {
   const img = evt.target;
   if (img.naturalWidth) {
@@ -225,13 +248,41 @@ $("#screen").addEventListener("load", (evt) => {
 
 $("#viewport").addEventListener("pointerdown", (evt) => {
   if (!ready() || $("#screen").hidden) return;
+  state.pointers.set(evt.pointerId, { x: evt.clientX, y: evt.clientY });
+  $("#viewport").setPointerCapture(evt.pointerId);
+  if (state.pointers.size === 2) {
+    // two fingers = pinch; stop being a drag
+    state.pinch = {
+      distance: pinchDistance(),
+      scale: state.zoom === "fit" ? fitScale() : Number(state.zoom),
+    };
+    drag = null;
+    return;
+  }
+  if (state.pointers.size > 2) return;
   const p = toDevice(evt);
   if (!p.inside) return;
   drag = { ...p, t: Date.now(), pointer: evt.pointerId };
-  $("#viewport").setPointerCapture(evt.pointerId);
+});
+
+$("#viewport").addEventListener("pointermove", (evt) => {
+  if (!state.pointers.has(evt.pointerId)) return;
+  state.pointers.set(evt.pointerId, { x: evt.clientX, y: evt.clientY });
+  if (state.pinch && state.pointers.size === 2) {
+    const ratio = pinchDistance() / Math.max(1, state.pinch.distance);
+    state.zoom = Math.max(0.1, Math.min(4, state.pinch.scale * ratio));
+    applyZoom();
+  }
 });
 
 $("#viewport").addEventListener("pointerup", async (evt) => {
+  const tracked = state.pointers.delete(evt.pointerId);
+  if (!tracked) return;
+  if (state.pinch) {
+    if (state.pointers.size < 2) state.pinch = null;
+    drag = null;
+    return;
+  }
   if (!drag || drag.pointer !== evt.pointerId) return;
   const end = toDevice(evt);
   const start = drag;
@@ -248,6 +299,73 @@ $("#viewport").addEventListener("pointerup", async (evt) => {
     }
   } catch (err) {
     toast(err.message, "err");
+  }
+});
+
+$("#viewport").addEventListener("pointercancel", (evt) => {
+  state.pointers.delete(evt.pointerId);
+  if (state.pointers.size < 2) state.pinch = null;
+  drag = null;
+});
+
+// trackpad pinch arrives as wheel+ctrlKey; plain wheel keeps scrolling the page
+$("#viewport").addEventListener("wheel", (evt) => {
+  if (!evt.ctrlKey || !ready()) return;
+  evt.preventDefault();
+  setZoom(evt.deltaY < 0 ? "in" : "out");
+}, { passive: false });
+
+$("#viewport").addEventListener("dblclick", () => {
+  if (!state.natural.w) return;
+  setZoom(state.zoom === "fit" ? "1" : "fit");
+});
+
+// ── keyboard passthrough ──────────────────────────────────────────────────
+// Characters are batched for ~90 ms so typing a word is one request instead of
+// one per key; named keys go through press_key, which the backends map to HID
+// usages (iOS) or keycodes (Android).
+const KEY_TO_OP = {
+  Enter: "enter",
+  Backspace: "backspace",
+  Tab: "tab",
+  Escape: "escape",
+  Delete: "delete",
+  ArrowUp: "up",
+  ArrowDown: "down",
+  ArrowLeft: "left",
+  ArrowRight: "right",
+};
+
+function flushTyped() {
+  const text = state.typed;
+  state.typed = "";
+  state.typeTimer = null;
+  if (!text) return;
+  op("type_text", { text })
+    .then(() => { $("#tap-info").textContent = `typed ${text.length} chars`; })
+    .catch((err) => toast(err.message, "err"));
+}
+
+window.addEventListener("keydown", (evt) => {
+  if (!ready()) return;
+  const t = evt.target;
+  if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" ||
+            t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+  if (evt.metaKey || evt.ctrlKey || evt.altKey) return;  // browser shortcuts stay browser's
+  const mapped = KEY_TO_OP[evt.key];
+  if (mapped) {
+    evt.preventDefault();
+    if (state.typed) flushTyped();
+    op("press_key", { key: mapped })
+      .then((res) => { $("#tap-info").textContent = `${mapped}${res && res.via ? ` (${res.via})` : ""}`; })
+      .catch((err) => toast(err.message, "err"));
+    return;
+  }
+  if (evt.key.length === 1) {
+    evt.preventDefault();
+    state.typed += evt.key;
+    clearTimeout(state.typeTimer);
+    state.typeTimer = setTimeout(flushTyped, 90);
   }
 });
 

@@ -18,6 +18,7 @@ Design notes worth keeping in mind when extending this file:
 from __future__ import annotations
 
 import json
+import hashlib
 import mimetypes
 import os
 import re
@@ -728,42 +729,79 @@ class Daemon:
 
     # ── streaming ───────────────────────────────────────────────────────────
     def relay_stream(self, session: Session, handler: Handler, fps: float) -> None:
+        """Relay device frames to one browser.
+
+        Three properties make this feel fast rather than merely work:
+
+        * every frame is flushed, so a frame leaves the process the moment it is
+          written instead of sitting in the socket buffer;
+        * identical consecutive frames are dropped, so a static screen costs
+          ~nothing while an animated one runs at full rate — the client can ask
+          for a high ceiling without paying for it when nothing moves;
+        * a broken upstream read (serve-sim closing the socket) reattaches
+          instead of ending the stream.
+        """
         if session.status != "ready":
             raise Conflict(f"session is {session.status}")
         backend = session.backend
         assert backend is not None
         handler.send_response(200)
         handler.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-        handler.send_header("Cache-Control", "no-store")
+        handler.send_header("Cache-Control", "no-store, no-transform")
         handler.send_header("Connection", "close")
+        handler.send_header("X-Accel-Buffering", "no")  # nginx: hand frames straight through
         handler.end_headers()
         session.metrics["stream_clients"] += 1
-        interval = 1.0 / max(0.5, fps)
+        interval = 1.0 / max(0.5, min(fps, 30.0))
+        refresh_after = 3.0     # resend an unchanged frame this often so proxies stay alive
         last_sent = 0.0
-        frames = 0
+        last_digest = ""
+        attempts = 0
         try:
-            for frame in backend.stream_frames():
-                now = time.time()
-                if now - last_sent < interval:
-                    continue
-                last_sent = now
-                header = (f"--frame\r\nContent-Type: {frame.content_type}\r\n"
-                          f"Content-Length: {len(frame.payload)}\r\n\r\n").encode()
-                handler.wfile.write(header + frame.payload + b"\r\n")
-                frames += 1
-                session.metrics["frames_served"] += 1
-                session.last_activity = max(session.last_activity, now)
-                if frames % 30 == 0 and handler.wfile.closed:
-                    break
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-        except Exception as exc:  # noqa: BLE001 - a stream must not die silently
-            session.metrics.setdefault("stream_errors", 0)
-            session.metrics["stream_errors"] += 1
-            self.log(f"stream relay error: {type(exc).__name__}: {exc}")
+            while attempts < 5:
+                try:
+                    for frame in backend.stream_frames():
+                        now = time.time()
+                        if now - last_sent < interval:
+                            continue
+                        payload = frame.payload
+                        digest = hashlib.blake2b(payload, digest_size=16).hexdigest()
+                        if digest == last_digest and (now - last_sent) < refresh_after:
+                            session.metrics["frames_skipped"] = session.metrics.get("frames_skipped", 0) + 1
+                            continue
+                        header = (f"--frame\r\nContent-Type: {frame.content_type}\r\n"
+                                  f"Content-Length: {len(payload)}\r\n\r\n").encode()
+                        handler.wfile.write(header)
+                        handler.wfile.write(payload)
+                        handler.wfile.write(b"\r\n")
+                        handler.wfile.flush()
+                        last_sent = now
+                        last_digest = digest
+                        session.metrics["frames_served"] += 1
+                        session.metrics["bytes_served"] = session.metrics.get("bytes_served", 0) + len(payload)
+                        session.last_activity = max(session.last_activity, now)
+                    break  # upstream closed cleanly: nothing left to relay
+                except (BrokenPipeError, ConnectionResetError):
+                    break  # the browser went away, which is normal
+                except Exception as exc:  # noqa: BLE001
+                    attempts += 1
+                    session.metrics["stream_errors"] = session.metrics.get("stream_errors", 0) + 1
+                    self.log(f"stream relay interrupted ({type(exc).__name__}: {exc}); "
+                             f"reattaching {attempts}/5")
+                    if not self._client_alive(handler):
+                        break
+                    time.sleep(min(1.0, 0.15 * attempts))
         finally:
             session.metrics["stream_clients"] = max(0, session.metrics["stream_clients"] - 1)
             handler.close_connection = True
+
+    @staticmethod
+    def _client_alive(handler: Handler) -> bool:
+        """Cheap liveness check: a closed socket must not keep a relay looping."""
+        try:
+            return not handler.wfile.closed
+        except Exception:  # noqa: BLE001
+            return False
 
     def _revoke(self, session_id: str) -> None:
         with self._tokens_lock:

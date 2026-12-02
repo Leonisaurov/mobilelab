@@ -119,6 +119,9 @@ input:focus, select:focus { outline: none; border-color: var(--accent); }
   padding: 0 2px;
 }
 .zoom { display: flex; align-items: center; gap: 6px; }
+.stage-right { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.hint-keys { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 1200px) { .hint-keys { display: none; } }
 .zoom-label { color: var(--muted); font-size: 12px; min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; }
 
 /* the viewport is the only thing that grows; the image is sized in px by JS

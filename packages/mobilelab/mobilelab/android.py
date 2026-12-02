@@ -28,7 +28,7 @@ from .util import Log, run, run_text, tail_file, wait_for
 
 KEYCODES = {
     "home": 3, "back": 4, "menu": 82, "enter": 66, "tab": 61, "delete": 67,
-    "power": 26, "volume_up": 24, "volume_down": 25, "mute": 164,
+    "backspace": 67, "power": 26, "volume_up": 24, "volume_down": 25, "mute": 164,
     "camera": 27, "app_switch": 187, "search": 84, "escape": 111,
     "up": 19, "down": 20, "left": 21, "right": 22, "space": 62,
     "wakeup": 224, "sleep": 223,

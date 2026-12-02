@@ -4,6 +4,7 @@ The rule these encode: a command that brings a device up does not return "bootin
 and leave the polling to the caller, and running it again after being killed
 attaches to the session that is still booting instead of starting a second device.
 """
+import json
 import os
 import sys
 import unittest
@@ -104,6 +105,34 @@ class McpStartTests(unittest.TestCase):
                 self.server(http).tools["mobilelab_start_session"]["handler"]({"platform": "ios"})
         self.assertIn("bootstatus timed out", str(ctx.exception))
         self.assertEqual(http.posts, 1)
+
+    def test_dispatch_starts_a_runner_and_returns_its_session(self):
+        http = FakeHttp([])
+        fake = mock.Mock(returncode=0, stderr="", stdout=json.dumps(
+            {"run": 42, "session": {"id": "run123", "platform": "android", "status": "ready"}}))
+        with mock.patch("subprocess.run", return_value=fake) as runner:
+            result = self.server(http).tools["mobilelab_start_session"]["handler"](
+                {"platform": "android", "dispatch": True, "repo": "o/r"})
+        self.assertEqual(result["session"]["id"], "run123")
+        self.assertEqual(http.posts, 0)
+        self.assertIn("--repo", runner.call_args[0][0])
+
+    def test_dispatch_failure_is_reported_not_swallowed(self):
+        http = FakeHttp([])
+        fake = mock.Mock(returncode=3, stderr="gh: not logged in", stdout="")
+        with mock.patch("subprocess.run", return_value=fake):
+            with self.assertRaises(MobileLabError) as ctx:
+                self.server(http).tools["mobilelab_start_session"]["handler"](
+                    {"platform": "android", "dispatch": True})
+        self.assertIn("not logged in", str(ctx.exception))
+
+    def test_dispatch_is_skipped_when_a_device_is_already_live(self):
+        http = FakeHttp([{"id": "live", "platform": "android", "status": "ready"}])
+        with mock.patch("subprocess.run") as runner:
+            result = self.server(http).tools["mobilelab_start_session"]["handler"](
+                {"platform": "android", "dispatch": True})
+        runner.assert_not_called()
+        self.assertEqual(result["session"]["id"], "live")
 
     def test_a_session_that_never_readies_times_out_and_names_it(self):
         http = FakeHttp([{"id": "slow", "platform": "ios", "status": "booting"}])

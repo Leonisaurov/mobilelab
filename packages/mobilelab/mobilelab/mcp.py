@@ -85,6 +85,10 @@ class Server:
                 "bundle_id": {"type": "string"},
                 "timeout_seconds": {"type": "number",
                                     "description": "how long to wait for the device (default 900)"},
+                "dispatch": {"type": "boolean",
+                             "description": "start a GitHub Actions runner if no daemon is "
+                                            "listening (adds ~5-10 min to the first call)"},
+                "repo": {"type": "string", "description": "owner/name (default MOBILELAB_REPO)"},
             }, "required": ["platform"]},
             lambda a: self._start(a))
 
@@ -220,6 +224,11 @@ class Server:
         existing = self._live_session(platform)
         if existing is not None:
             session = existing
+        elif args.get("dispatch"):
+            # No daemon is listening (nothing has started a runner). Fall back to
+            # the CLI, which knows how to dispatch the workflow and already blocks
+            # until the device is ready.
+            session = self._dispatch(platform, args, int(budget) + 600)
         else:
             body: Dict[str, Any] = {"platform": platform}
             for key in ("device", "runtime", "ttl"):
@@ -247,6 +256,38 @@ class Server:
                 f"call again to keep waiting on session {session['id']}",
                 code="timeout", status=504)
         return {"session": session}
+
+    def _dispatch(self, platform: str, args: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+        """Start a runner by running `mobilelab.cli up` and return its session."""
+        import subprocess
+
+        cmd = [sys.executable, "-m", "mobilelab.cli", "up", platform,
+               "--wait", str(max(timeout - 600, 300)), "--json"]
+        repo = args.get("repo") or os.environ.get("MOBILELAB_REPO")
+        if repo:
+            cmd += ["--repo", repo]
+        if args.get("ttl"):
+            cmd += ["--ttl", args["ttl"]]
+        for key in ("device", "runtime"):
+            if args.get(key):
+                cmd += ["--input", f"{key}={args[key]}"]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        payload: Optional[Dict[str, Any]] = None
+        for line in reversed((proc.stdout or "").strip().splitlines()):
+            try:
+                payload = json.loads(line)
+                break
+            except ValueError:
+                continue
+        if payload is None:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()[-6:]
+            raise MobileLabError(
+                f"dispatch failed (rc={proc.returncode}): " + " | ".join(detail),
+                code="dispatch_failed", status=502)
+        if not payload.get("session"):
+            raise MobileLabError(
+                f"dispatch finished without a session: {payload}", code="dispatch_failed", status=502)
+        return payload["session"]
 
     def _live_session(self, platform: str) -> Optional[Dict[str, Any]]:
         try:

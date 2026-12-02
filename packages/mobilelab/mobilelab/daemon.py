@@ -574,6 +574,7 @@ class Daemon:
         self._auth_failures: List[float] = []
         self._auth_ok = 0
         self._auth_failed = 0
+        self._auth_warned_at = 0.0
         self._stop = threading.Event()
         self.httpd: Optional[ThreadingHTTPServer] = None
 
@@ -587,9 +588,13 @@ class Daemon:
             self._auth_failures = [t for t in self._auth_failures if now - t < AUTH_FAILURE_WINDOW]
             self._auth_failures.append(now)
             self._auth_failed += 1
-            if len(self._auth_failures) > AUTH_FAILURE_LIMIT:
-                self.log(f"WARNING: {len(self._auth_failures)} auth failures in "
-                         f"{AUTH_FAILURE_WINDOW:.0f}s from the network")
+            # One line per window, not one per request: a public hostname gets
+            # scanned constantly and the log must stay readable.
+            if len(self._auth_failures) > AUTH_FAILURE_LIMIT and now - self._auth_warned_at > AUTH_FAILURE_WINDOW:
+                self._auth_warned_at = now
+                self.log(f"WARNING: {len(self._auth_failures)} rejected auth attempts in "
+                         f"{AUTH_FAILURE_WINDOW:.0f}s (normal for a public endpoint; "
+                         f"total {self._auth_failed})")
 
     def auth_stats(self) -> Dict[str, Any]:
         with self._auth_lock:

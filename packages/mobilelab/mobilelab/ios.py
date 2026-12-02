@@ -254,7 +254,7 @@ class IOSBackend(Backend):
             except MobileLabError:
                 return False
         try:
-            wait_for(healthy, timeout=90, interval=1.0, what="serve-sim helper health")
+            wait_for(healthy, timeout=200, interval=1.0, what="serve-sim helper health")
         except MobileLabError:
             raise BackendError("serve-sim did not become healthy",
                                detail={"log": tail_file(log_path, 4000)})
@@ -351,16 +351,16 @@ class IOSBackend(Backend):
         # HID input but reports "Accessibility unavailable on this simulator".
         # serve-sim's own CI does exactly this (`open -ga Simulator`) after boot.
         if os.environ.get("MOBILELAB_SIMULATOR_GUI", "1") != "0":
-            # Best effort with a short timeout: `open` can block for a minute on a
-            # cold runner, and a missing GUI must not kill the session — frames and
-            # HID work without it; only the accessibility tree needs it.
+            # Fire and forget: `open` can block for a minute on a cold runner and
+            # must never delay (or fail) the session. serve-sim is started right
+            # after; the AX retry loop waits for the bridge if it is still warming.
             try:
-                proc = run(["open", "-ga", "Simulator"], timeout=20, check=False)
-                self.log(f"opened Simulator.app (rc={proc.returncode}) for accessibility")
-            except MobileLabError as exc:
-                self.log(f"could not open Simulator.app ({exc.message}); "
-                         f"continuing without the accessibility GUI")
-            time.sleep(3)
+                subprocess.Popen(["open", "-ga", "Simulator"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+                self.log("requested Simulator.app (background) for accessibility")
+            except OSError as exc:
+                self.log(f"could not request Simulator.app ({exc}); continuing")
 
     def _device_state(self, udid: str) -> str:
         for dev in self.devices():

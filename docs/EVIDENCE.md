@@ -94,6 +94,24 @@ the route list has no `pasteboard`, so Unicode cannot be typed, and the caller i
 told why instead of getting a silent no-op. `mobilelab down ios` then stopped the
 session (`health` 502 afterwards).
 
+### MCP — an agent starts the runner, looks at the device, and stops it
+
+A stdio client (initialize → tools/call …) against `mobilelab.mcp`, no human in
+between. Session `a869994f3052`, Android 35 on the Ubuntu runner with KVM
+(`/dev/kvm` present and accessible, boot 22.98 s, `emulator-5554`, 1080x2400):
+
+| tool | seconds | what came back |
+| --- | --- | --- |
+| `mobilelab_start_session` (dispatch) | 136 s first time, 0.3 s attaching | the runner was queued, the device booted, and the tool returned it `ready` |
+| `mobilelab_screenshot` | 1.1 s | 45,890-byte PNG as an MCP **image** content block (61,188 base64 chars, `iVBORw0KGgo`) |
+| `mobilelab_ui_tree` | 2.4 s | real hierarchy: `com.mobilelab.demo`, `FrameLayout` 1080x2400 |
+| `mobilelab_stop_session` | 2.0 s | `status: stopped` |
+
+The first dispatch exposed a bug worth recording: `up --json` pretty-prints, and
+a line-by-line parser took the bare `1001` inside `kvm.groups` as the payload
+(`'int' object has no attribute 'get'`) while the device was actually fine. The
+parser now reads the document; four tests pin the pretty-print case.
+
 ## Verified end to end
 
 ### iOS — device, screen, tree, input, recording, auth
@@ -187,7 +205,6 @@ no artefacts) with MJPEG as the automatic fallback.
 
 | Claim | Why not |
 | --- | --- |
-| MCP interactive tools (tap, screenshot, logs) from a real agent | the handshake, the 19 tools and `list_sessions` were exercised; the rest was not driven by a model yet |
 | `launchctl` fallback inside `launch_app` | the Intel run's launch returned normally, so the retry path did not fire |
 
 ## Infrastructure observations worth keeping

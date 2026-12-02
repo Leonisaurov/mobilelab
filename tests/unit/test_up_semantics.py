@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "packages
 
 from mobilelab.cli import _pick_session  # noqa: E402
 from mobilelab.errors import MobileLabError  # noqa: E402
-from mobilelab.mcp import Server  # noqa: E402
+from mobilelab.mcp import Server, _json_object_from_output  # noqa: E402
 
 
 class PickSessionTests(unittest.TestCase):
@@ -38,6 +38,26 @@ class PickSessionTests(unittest.TestCase):
 
     def test_platform_is_respected(self):
         self.assertEqual(_pick_session(self.sessions, "android")["id"], "e")
+
+
+class CliOutputParsingTests(unittest.TestCase):
+    """`--json` is pretty-printed; a number inside an array must not win."""
+
+    def test_pretty_printed_payload_with_numbers_in_arrays(self):
+        text = json.dumps({"run": None,
+                           "session": {"id": "abc", "info": {"groups": [4, 1001]}}},
+                          indent=2)
+        self.assertEqual(_json_object_from_output(text)["session"]["id"], "abc")
+
+    def test_progress_lines_before_the_payload(self):
+        text = "  waiting for the daemon\n" + json.dumps({"session": {"id": "z"}}, indent=2)
+        self.assertEqual(_json_object_from_output(text)["session"]["id"], "z")
+
+    def test_a_bare_number_is_not_a_payload(self):
+        self.assertIsNone(_json_object_from_output("1001"))
+
+    def test_garbage_returns_none(self):
+        self.assertIsNone(_json_object_from_output(""))
 
 
 class FakeHttp:

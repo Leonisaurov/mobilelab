@@ -27,6 +27,35 @@ from .util import HttpClient
 PROTOCOL_VERSION = "2025-06-18"
 
 
+def _json_object_from_output(text: str) -> Optional[Dict[str, Any]]:
+    """The first complete JSON object in a CLI's stdout.
+
+    `mobilelab --json` pretty-prints, so parsing line by line is wrong: a bare
+    number inside an array (kvm.groups: [..., 1001]) parses happily and shadowed
+    the real payload. Parse the document; if the CLI printed progress first, try
+    each '{' until one closes into an object.
+    """
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        value = json.loads(text)
+        if isinstance(value, dict):
+            return value
+    except ValueError:
+        pass
+    for index, char in enumerate(text):
+        if char != "{":
+            continue
+        try:
+            value = json.loads(text[index:])
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
 class Server:
     def __init__(self, http: HttpClient, profile_token_for=None):
         self.http = http
@@ -272,13 +301,7 @@ class Server:
             if args.get(key):
                 cmd += ["--input", f"{key}={args[key]}"]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        payload: Optional[Dict[str, Any]] = None
-        for line in reversed((proc.stdout or "").strip().splitlines()):
-            try:
-                payload = json.loads(line)
-                break
-            except ValueError:
-                continue
+        payload = _json_object_from_output(proc.stdout or "")
         if payload is None:
             detail = (proc.stderr or proc.stdout or "").strip().splitlines()[-6:]
             raise MobileLabError(

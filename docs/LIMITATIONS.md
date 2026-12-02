@@ -81,14 +81,23 @@ Nothing here is a placeholder for something that secretly works.
 
 ## Infrastructure
 
-- **macOS jobs may never get a runner.** A `workflow_dispatch` iOS run can sit
-  `queued` for ~15 minutes and then be cancelled with zero steps executed, while a
-  Linux job launched in the same minute succeeds. Measured with the billing API on
-  2026-12-02: this repository had used **187 macOS 3-core minutes** (≈1870 of the
-  2000-minute monthly allowance, because macOS is charged at 10×), so a 15–25
-  minute session no longer fits and the job is dropped instead of failing loudly.
-  Check `GET /users/{user}/settings/billing/usage` (needs the `user` token scope)
-  before assuming a workflow bug.
+- **macOS runs can be cancelled before they start — it is capacity, not quota.**
+  A `workflow_dispatch` iOS run can sit `queued` for ~15 minutes and then be
+  cancelled with zero steps executed, while a Linux job launched in the same
+  minute succeeds. GitHub states the reason in the job annotation:
+
+  ```
+  The job was not acquired by Runner of type hosted even after multiple attempts
+  Due to capacity constraints, jobs targeting macOS arm64 runners may experience
+  longer queue times.
+  ```
+
+  Public repositories do not spend minutes, and the billing API agrees with that
+  (187 macOS minutes in this repo, gross $11.59, net $0.00 — fully discounted), so
+  looking at the quota is the wrong instinct here. macOS arm64 (`macos-26`,
+  `macos-15`) is the constrained pool; retry later, or keep sessions short so a
+  single allocation covers the work. A `macos-15-intel` fallback is not an option:
+  serve-sim ships an arm64 binary.
 - **Cloudflare quick tunnels are rate-limited — per IP, including the relay's.**
   Provisioning a *new* quick tunnel several times within an hour returns
   `429 [10000] Tunnelstore request failed` from the runner's IP and, once that

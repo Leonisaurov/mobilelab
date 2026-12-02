@@ -89,11 +89,14 @@ no artefacts) with MJPEG as the automatic fallback.
 
 ## Infrastructure observations worth keeping
 
-* **macOS jobs cancelled while queued.** Four runs on 2026-12-02 ended as
-  `cancelled` with zero steps executed after ~15 minutes in the queue, while a
-  Linux job launched in the same minute succeeded. That pattern points at the
-  macOS minute quota or runner availability, not at the workflow. Check
-  Settings → Billing → Actions before debugging code.
+* **macOS jobs cancelled while queued — capacity, not quota.** Four runs on
+  2026-12-02 ended as `cancelled` with zero steps executed after ~15 minutes in
+  the queue, while a Linux job launched in the same minute succeeded. GitHub's own
+  job annotation names the cause: *"The job was not acquired by Runner of type
+  hosted even after multiple attempts … macOS arm64 runners may experience longer
+  queue times."* The billing API rules out a quota explanation: 187 macOS minutes
+  in this repository, gross $11.59, **net $0.00** (public repositories do not spend
+  minutes). Retry later; nothing in the workflow is wrong.
 * **Cancelling a run leaves the relay port bound.** `gh run cancel` can kill the
   runner before the SSH reverse forward is cleaned up, so `127.0.0.1:18080` on the
   relay stays listening and the next run publishes to a port nginx is not

@@ -47,18 +47,36 @@ Run [`46819034662`](https://github.com/Leonisaurov/mobilelab/actions/runs/468190
 * MP4 recording produced by the device's own encoder;
 * a request with a wrong token returned `401 {"error":"unauthorized"}`.
 
-### Android — emulator, APK, launch, tree, navigation
+### Android — emulator, APK, launch, tree, navigation, recording
 
-Run [`46819705136`](https://github.com/Leonisaurov/mobilelab/actions/runs/46819705136)
-(`android-session.yml`, `ubuntu-24.04`, KVM):
+Run [`46980962044`](https://github.com/Leonisaurov/mobilelab/actions/runs/46980962044)
+(`android-session.yml`, `mode=ci`, `e2e=true`, `ubuntu-24.04`, KVM) finished
+**success with 14 of 14 checks**:
 
-* emulator booted, `adb` saw the device;
-* the demo APK was installed (`adb install -r -t`) and launched;
-* its text appeared in the UI tree and the app navigated to a second screen;
-* no crashes in logcat;
-* 10 of 12 checks passed — the two failures were `screenrecord`, which was fixed
-  afterwards (`Popen` + `pkill -INT screenrecord` + `adb pull`) and **has not been
-  re-run since**.
+```
+device pixel_7 | API 35 | arch x86_64 | avd mobilelab_35_pixel_7
+screen 1080x2400 | APK installed and launched (com.mobilelab.demo, 12 texts in the tree)
+tap changed pixels | typed "mobilelab e2e" visible in the tree | navigated to "Second screen"
+logcat: 160 lines, no crash | wrong token rejected with 401
+recording: e2e.mp4, 123,697 bytes
+```
+
+The MP4 is a real, finalised file, not a truncated one — `ftyp mp42`, ISO Media
+MP4 v2, `mvhd` present at byte 36 (the atom only exists once the recorder has
+closed the file, which is what `pkill -INT` is for), and `screenrecord.log` is
+empty because the device had nothing to complain about.
+
+The earlier run [`46819705136`](https://github.com/Leonisaurov/mobilelab/actions/runs/46819705136)
+is where KVM was first confirmed (`/dev/kvm` `crw-rw-rw-` after the udev rule,
+emulator booted, APK installed, tree and navigation verified) and where recording
+failed with `command timed out after 15s: adb shell screenrecord …` — the old
+implementation waited on a foreground command that runs for the whole take.
+
+One trap worth remembering: the AVD is cached across runs, so it still held the
+previous build of the demo app, while the demo keystore was regenerated each run.
+`adb install -r` refused with `INSTALL_FAILED_UPDATE_INCOMPATIBLE`. `install_app`
+now replaces the stale package and retries, and the keystore is cached too so the
+signature stays stable.
 
 ### iOS — app install
 
@@ -107,7 +125,6 @@ no artefacts) with MJPEG as the automatic fallback.
 | Claim | Why not |
 | --- | --- |
 | `mobilelab up` from queue to ready device | never observed end to end (steps verified individually) |
-| Android `screenrecord` after the `Popen` fix | no Android run since |
 | MCP server driven by a real agent | the server starts and speaks the protocol; no end-to-end agent run is recorded |
 | iOS typing of non-ASCII | pinned beta supports it via pasteboard; only ASCII was exercised |
 | `launchctl` fallback inside `launch_app` | the Intel run's launch returned normally, so the retry path did not fire |

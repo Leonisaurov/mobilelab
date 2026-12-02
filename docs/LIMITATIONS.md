@@ -57,6 +57,10 @@ Nothing here is a placeholder for something that secretly works.
 - **One emulator per job.** The device is bound to `emulator-5554`. A second
   concurrent session in the same job would collide; concurrent Android sessions
   need separate jobs (which is the supported pattern).
+- **The AVD is cached between runs**, so it keeps the apps a previous run left
+  installed. `adb install -r` refuses a package whose signature changed
+  (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`); `install_app` now uninstalls the stale
+  copy and retries, and the demo keystore is cached so this is rare in practice.
 - **Non-ASCII text input.** `input text` is ASCII-only. A guest IME
   (ADBKeyboard) would be required and was not added — it is unverified here.
 - **`stop_device` is terminal.** `adb emu kill` ends the emulator that the

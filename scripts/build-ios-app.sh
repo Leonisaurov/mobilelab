@@ -26,6 +26,7 @@ swiftc \
   -sdk "$SDK_PATH" \
   -target "${ARCH}-apple-ios${MIN_IOS}-simulator" \
   -swift-version 5 \
+  -parse-as-library \
   -O \
   -o "$APP/MobileLabDemo" \
   "$SRC/Sources/App.swift"

@@ -74,6 +74,12 @@ Three entry points, pick the one the agent already speaks:
 
 **CLI** — anything with a shell. `mobilelab` returns JSON with `--json` and stable
 exit codes, so an agent can loop `inspect → tap → inspect` without parsing prose.
+Install it once by symlinking the launcher (it follows the link back to the
+checkout, so there is no virtualenv and nothing to keep in sync):
+
+```bash
+ln -s "$PWD/bin/mobilelab" ~/.local/bin/mobilelab
+```
 
 **MCP** — an agent host that speaks Model Context Protocol over stdio. The server
 is a stateless bridge to the HTTP API, so it runs wherever the agent runs:
@@ -87,7 +93,8 @@ mcp_servers:
       PYTHONPATH: "/path/to/mobilelab/packages/mobilelab"
       MOBILELAB_URL: "https://mobilelab.dolci-vita.link"
       MOBILELAB_TOKEN: "<control token>"
-    timeout: 300
+      MOBILELAB_REPO: "owner/mobilelab"     # lets the tool dispatch a runner
+    timeout: 1200                          # a dispatch boots a runner inside one call
 ```
 
 It advertises 19 tools (`mobilelab_start_session`, `mobilelab_screenshot`,
@@ -97,6 +104,15 @@ actually look at the device. Without `--server/--token` it falls back to
 `MOBILELAB_URL`/`MOBILELAB_TOKEN`, then to the CLI profile at
 `~/.config/mobilelab/profile.json` — so an agent that has run `mobilelab connect`
 needs no extra configuration.
+
+`mobilelab_start_session` does not return "booting" and leave you polling: it
+waits until the device is ready, reuses a session that already exists, and — with
+`dispatch: true` — starts a GitHub Actions runner first when no daemon is
+listening. If your own timeout kills it, call it again and it attaches to the
+session that is still booting.
+
+The CLI follows the same rule: `mobilelab up ios` blocks until the device answers,
+and running it again resumes the boot instead of starting a second device.
 
 Verified on Hermes: `hermes mcp test mobilelab` connects in ~1.4 s and lists the
 19 tools; a `mobilelab_list_sessions` call returned the live device.

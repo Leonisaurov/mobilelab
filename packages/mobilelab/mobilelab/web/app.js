@@ -2,11 +2,18 @@
 //
 // Auth is an HttpOnly cookie set by the server's bootstrap page (the token
 // arrives in the URL fragment, is exchanged for the cookie and removed from the
-// address bar). All API calls here are same-origin, so nothing needs a header.
+// address bar), so every call here is same-origin and header-free.
+//
+// Two details make the device usable rather than merely visible:
+//   1. the image is sized in explicit CSS pixels (fit or a chosen scale), so its
+//      bounding box is exactly the picture — no letterboxing to skew taps;
+//   2. every device operation reports its result through a toast, because a
+//      silent click is indistinguishable from a broken device.
 
 const $ = (sel) => document.querySelector(sel);
-const state = { session: null, timer: null, recording: false, fps: 8 };
+const state = { session: null, fps: 8, zoom: "fit", timer: null, recording: false, natural: { w: 0, h: 0 } };
 
+// ── plumbing ───────────────────────────────────────────────────────────────
 async function api(method, path, body) {
   const res = await fetch(path, {
     method,
@@ -20,16 +27,154 @@ async function api(method, path, body) {
   return data;
 }
 
-function fmtSeconds(s) {
-  s = Math.max(0, Math.round(s));
-  const m = Math.floor(s / 60);
-  const r = s % 60;
-  return `${m}:${String(r).padStart(2, "0")}`;
+function toast(message, kind = "") {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = message;
+  $("#toasts").appendChild(el);
+  setTimeout(() => el.remove(), 4200);
 }
 
-function setStatus(text) { $("#session-meta").textContent = text; }
+const fmt = (s) => {
+  s = Math.max(0, Math.round(s));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
 
-// ── sessions ───────────────────────────────────────────────────────────────
+const ready = () => state.session && state.session.status === "ready";
+
+async function op(name, args = {}) {
+  if (!ready()) throw new Error("no ready session");
+  const { result } = await api("POST", `/v1/sessions/${state.session.id}/ops`, { op: name, args });
+  return result;
+}
+
+// ── sizing: the image box always equals the rendered picture ───────────────
+function fitScale() {
+  const viewport = $("#viewport");
+  if (!state.natural.w) return 1;
+  return Math.min(
+    (viewport.clientWidth - 28) / state.natural.w,
+    (viewport.clientHeight - 28) / state.natural.h
+  );
+}
+
+function applyZoom() {
+  const img = $("#screen");
+  if (!state.natural.w || img.hidden) return;
+  const scale = state.zoom === "fit" ? fitScale() : Number(state.zoom);
+  img.style.width = `${Math.round(state.natural.w * scale)}px`;
+  img.style.height = `${Math.round(state.natural.h * scale)}px`;
+  $("#zoom-label").textContent = state.zoom === "fit"
+    ? `fit · ${Math.round(scale * 100)}%`
+    : `${Math.round(scale * 100)}%`;
+}
+
+function setZoom(next) {
+  if (next === "fit") state.zoom = "fit";
+  else if (next === "in") state.zoom = Math.min(4, (state.zoom === "fit" ? fitScale() : Number(state.zoom)) * 1.25);
+  else if (next === "out") state.zoom = Math.max(0.1, (state.zoom === "fit" ? fitScale() : Number(state.zoom)) / 1.25);
+  else if (next === "1") state.zoom = 1;
+  applyZoom();
+}
+
+new ResizeObserver(() => applyZoom()).observe(document.body);
+
+// ── session wiring ─────────────────────────────────────────────────────────
+function renderFacts(session) {
+  const dl = $("#session-facts");
+  dl.innerHTML = "";
+  if (!session) {
+    dl.innerHTML = "<dt>—</dt><dd>no session</dd>";
+    return;
+  }
+  const info = session.info || {};
+  const rows = [
+    ["id", session.id],
+    ["status", session.status],
+    ["platform", session.platform],
+    ["device", info.model || session.device || "—"],
+    ["runtime", info.runtime || session.runtime || "—"],
+    ["screen", info.screen ? `${info.screen.width}×${info.screen.height}` : "—"],
+    ["boot", info.boot_seconds ? `${info.boot_seconds}s` : "—"],
+    ["ops", session.metrics ? `${session.metrics.ops} (${session.metrics.errors} errors)` : "—"],
+    ["artifacts", String((session.artifacts || []).length)],
+  ];
+  if (info.serve_sim_routes) rows.push(["serve-sim", info.serve_sim_routes.join(", ")]);
+  if (session.expires_at) rows.push(["expires", new Date(session.expires_at * 1000).toLocaleTimeString()]);
+  for (const [k, v] of rows) {
+    const dt = document.createElement("dt");
+    dt.textContent = k;
+    const dd = document.createElement("dd");
+    dd.textContent = v;
+    dl.append(dt, dd);
+  }
+}
+
+function startStream() {
+  $("#screen").src = `/v1/sessions/${state.session.id}/stream.mjpeg?fps=${state.fps}&t=${Date.now()}`;
+  $("#fps-badge").hidden = false;
+  $("#fps-badge").textContent = `${state.fps} fps relay`;
+}
+
+function startCountdown() {
+  clearInterval(state.timer);
+  const el = $("#countdown");
+  el.hidden = false;
+  let remaining = state.session.remaining_seconds || 0;
+  const tick = () => {
+    el.textContent = remaining > 0 ? `expires in ${fmt(remaining)}` : "expired";
+    el.classList.toggle("low", remaining < 120);
+    if (remaining <= 0) { clearInterval(state.timer); return; }
+    remaining -= 1;
+  };
+  tick();
+  state.timer = setInterval(tick, 1000);
+}
+
+function attach(session) {
+  const previous = state.session;
+  const mustReloadStream = !previous || previous.id !== session.id ||
+    (previous.status !== "ready" && session.status === "ready");
+  state.session = session;
+  $("#btn-stop").disabled = false;
+  $("#pulse").classList.toggle("live", session.status === "ready");
+
+  if (session.status !== "ready") {
+    $("#screen").hidden = true;
+    $("#stage-empty").hidden = false;
+    $("#fps-badge").hidden = true;
+    $("#session-meta").textContent = `${session.status} · ${session.platform}` +
+      (session.error ? ` — ${session.error.message}` : "");
+    clearInterval(state.timer);
+    $("#countdown").hidden = true;
+    renderFacts(session);
+    return;
+  }
+
+  $("#stage-empty").hidden = true;
+  $("#screen").hidden = false;
+  $("#session-meta").textContent = `ready · ${session.platform} · ${session.info?.model || session.device || ""}`;
+  if (mustReloadStream) { startStream(); loadCaps(); }
+  startCountdown();
+  renderFacts(session);
+}
+
+function detach() {
+  state.session = null;
+  const img = $("#screen");
+  img.hidden = true;
+  img.removeAttribute("src");
+  state.natural = { w: 0, h: 0 };
+  $("#stage-empty").hidden = false;
+  $("#session-meta").textContent = "no session";
+  $("#pulse").classList.remove("live");
+  $("#btn-stop").disabled = true;
+  $("#countdown").hidden = true;
+  $("#fps-badge").hidden = true;
+  clearInterval(state.timer);
+  renderFacts(null);
+}
+
 async function refreshSessions() {
   try {
     const { sessions } = await api("GET", "/v1/sessions");
@@ -39,7 +184,7 @@ async function refreshSessions() {
     for (const s of sessions) {
       const opt = document.createElement("option");
       opt.value = s.id;
-      opt.textContent = `${s.platform} · ${s.device || "auto"} · ${s.status}`;
+      opt.textContent = `${s.platform} · ${s.info?.model || s.device || "auto"} · ${s.status}`;
       select.appendChild(opt);
     }
     const pick = sessions.find((s) => s.id === current) || sessions.find((s) => s.status === "ready");
@@ -50,112 +195,50 @@ async function refreshSessions() {
       detach();
     }
   } catch (err) {
-    setStatus(err.message);
-  }
-}
-
-function attach(session) {
-  const changed = !state.session || state.session.id !== session.id || state.session.status !== session.status;
-  state.session = session;
-  $("#btn-stop").disabled = false;
-  setStatus(`${session.status} · ${session.platform} · ${session.info?.model || session.device || ""}`);
-  if (session.status !== "ready") {
-    $("#screen").hidden = true;
-    $("#stage-empty").hidden = false;
-    clearInterval(state.timer);
-    return;
-  }
-  $("#stage-empty").hidden = true;
-  if (changed) startStream();
-  startCountdown();
-  if (changed) loadCaps();
-}
-
-function detach() {
-  state.session = null;
-  $("#screen").hidden = true;
-  $("#stage-empty").hidden = false;
-  $("#session-meta").textContent = "no session";
-  $("#btn-stop").disabled = true;
-  $("#countdown").hidden = true;
-  clearInterval(state.timer);
-}
-
-function startStream() {
-  const img = $("#screen");
-  img.hidden = false;
-  img.src = `/v1/sessions/${state.session.id}/stream.mjpeg?fps=${state.fps}&t=${Date.now()}`;
-}
-
-function startCountdown() {
-  clearInterval(state.timer);
-  const el = $("#countdown");
-  el.hidden = false;
-  let remaining = state.session.remaining_seconds || 0;
-  const tick = () => {
-    el.textContent = `session ${fmtSeconds(remaining)}`;
-    if (remaining <= 0) { el.textContent = "session expired"; clearInterval(state.timer); return; }
-    remaining -= 1;
-  };
-  tick();
-  state.timer = setInterval(tick, 1000);
-}
-
-async function loadCaps() {
-  try {
-    const { operations } = await api("GET", `/v1/sessions/${state.session.id}/ops`);
-    const list = $("#caps-out");
-    list.innerHTML = "";
-    for (const [op, meta] of Object.entries(operations).sort()) {
-      const li = document.createElement("li");
-      const mark = document.createElement("span");
-      mark.className = meta.supported ? "yes" : "no";
-      mark.textContent = meta.supported ? "✔" : "✕";
-      const text = document.createElement("span");
-      text.textContent = op + (meta.note || meta.reason ? ` — ${meta.note || meta.reason}` : "");
-      li.append(mark, text);
-      list.appendChild(li);
-    }
-  } catch (err) {
-    $("#caps-out").textContent = err.message;
+    toast(err.message, "err");
   }
 }
 
 // ── device input ───────────────────────────────────────────────────────────
-// Coordinates are sent in *device pixels*: the mapping uses the image's natural
-// size, so a scaled-down viewport never shifts a tap.
+// Explicit pixel sizing means the element rect == the picture, so this mapping
+// is exact at any zoom level.
 function toDevice(evt) {
-  const img = $("#screen");
-  const rect = img.getBoundingClientRect();
+  const rect = $("#screen").getBoundingClientRect();
   const nx = (evt.clientX - rect.left) / rect.width;
   const ny = (evt.clientY - rect.top) / rect.height;
   return {
-    x: Math.round(nx * img.naturalWidth),
-    y: Math.round(ny * img.naturalHeight),
+    x: Math.round(nx * state.natural.w),
+    y: Math.round(ny * state.natural.h),
+    inside: nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1,
   };
 }
 
-async function op(name, args = {}) {
-  if (!state.session || state.session.status !== "ready") throw new Error("no ready session");
-  return api("POST", `/v1/sessions/${state.session.id}/ops`, { op: name, args });
-}
+let drag = null;
 
-let dragStart = null;
-
-$("#screen-wrap").addEventListener("pointerdown", (e) => {
-  if (!state.session || state.session.status !== "ready") return;
-  dragStart = { ...toDevice(e), t: Date.now(), pointer: e.pointerId };
-  $("#screen-wrap").setPointerCapture(e.pointerId);
+$("#screen").addEventListener("load", (evt) => {
+  const img = evt.target;
+  if (img.naturalWidth) {
+    state.natural = { w: img.naturalWidth, h: img.naturalHeight };
+    applyZoom();
+  }
 });
 
-$("#screen-wrap").addEventListener("pointerup", async (e) => {
-  if (!dragStart || dragStart.pointer !== e.pointerId) return;
-  const end = toDevice(e);
-  const start = dragStart;
-  dragStart = null;
+$("#viewport").addEventListener("pointerdown", (evt) => {
+  if (!ready() || $("#screen").hidden) return;
+  const p = toDevice(evt);
+  if (!p.inside) return;
+  drag = { ...p, t: Date.now(), pointer: evt.pointerId };
+  $("#viewport").setPointerCapture(evt.pointerId);
+});
+
+$("#viewport").addEventListener("pointerup", async (evt) => {
+  if (!drag || drag.pointer !== evt.pointerId) return;
+  const end = toDevice(evt);
+  const start = drag;
+  drag = null;
   const distance = Math.hypot(end.x - start.x, end.y - start.y);
   try {
-    if (distance < 12) {
+    if (distance < 14) {
       await op("tap", { x: end.x, y: end.y });
       $("#tap-info").textContent = `tap ${end.x},${end.y}`;
     } else {
@@ -164,15 +247,27 @@ $("#screen-wrap").addEventListener("pointerup", async (e) => {
       $("#tap-info").textContent = `swipe ${start.x},${start.y} → ${end.x},${end.y}`;
     }
   } catch (err) {
-    $("#tap-info").textContent = err.message;
+    toast(err.message, "err");
   }
 });
 
 document.querySelectorAll("[data-key]").forEach((btn) => {
   btn.addEventListener("click", async () => {
     try { await op("press_key", { key: btn.dataset.key }); }
-    catch (err) { $("#tap-info").textContent = err.message; }
+    catch (err) { toast(err.message, "err"); }
   });
+});
+
+$("#btn-rotate").addEventListener("click", async () => {
+  try {
+    await op("rotate", { orientation: "landscape_left" });
+    setTimeout(async () => {
+      try {
+        await op("rotate", { orientation: "portrait" });
+        toast("rotated and back to portrait", "ok");
+      } catch (err) { toast(err.message, "err"); }
+    }, 900);
+  } catch (err) { toast(err.message, "err"); }
 });
 
 $("#btn-type").addEventListener("click", async () => {
@@ -181,74 +276,94 @@ $("#btn-type").addEventListener("click", async () => {
   try {
     await op("type_text", { text: input.value });
     input.value = "";
-  } catch (err) { $("#tap-info").textContent = err.message; }
+  } catch (err) { toast(err.message, "err"); }
+});
+$("#text-input").addEventListener("keydown", (evt) => {
+  if (evt.key === "Enter") $("#btn-type").click();
 });
 
-$("#text-input").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") $("#btn-type").click();
-});
-
-$("#btn-rotate").addEventListener("click", async () => {
-  try {
-    const { result } = await op("rotate", { orientation: "landscape_left" });
-    await op("rotate", { orientation: "portrait" });
-    $("#tap-info").textContent = `rotated (${JSON.stringify(result)})`;
-  } catch (err) { $("#tap-info").textContent = err.message; }
-});
+async function download(path, filename) {
+  const res = await fetch(path);
+  if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
+  const blob = await res.blob();
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+}
 
 $("#btn-shot").addEventListener("click", async () => {
-  if (!state.session) return;
+  if (!ready()) return toast("no ready session", "err");
   try {
-    await op("screenshot", { name: "ui-shot.png" });
-    const res = await fetch(`/v1/sessions/${state.session.id}/artifacts/ui-shot.png`);
-    const blob = await res.blob();
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.download = "mobilelab-shot.png";
-    link.click();
-    URL.revokeObjectURL(link.href);
-  } catch (err) { $("#tap-info").textContent = err.message; }
+    const name = `shot-${Date.now()}.png`;
+    await op("screenshot", { name });
+    await download(`/v1/sessions/${state.session.id}/artifacts/${name}`, name);
+    toast("screenshot saved", "ok");
+  } catch (err) { toast(err.message, "err"); }
 });
 
 $("#btn-record").addEventListener("click", async () => {
   const btn = $("#btn-record");
+  if (!ready()) return toast("no ready session", "err");
   try {
     if (!state.recording) {
       await op("start_recording", { fps: 30 });
       state.recording = true;
       btn.classList.add("on");
-      btn.textContent = "■ Stop recording";
+      btn.textContent = "■ Stop";
+      toast("recording started", "ok");
     } else {
-      const name = `ui-recording-${Date.now()}.mp4`;
+      const name = `rec-${Date.now()}.mp4`;
       await op("stop_recording", { name });
       state.recording = false;
       btn.classList.remove("on");
       btn.textContent = "● Record";
-      const res = await fetch(`/v1/sessions/${state.session.id}/artifacts/${name}`);
-      const blob = await res.blob();
-      const link = document.createElement("a");
-      link.href = URL.createObjectURL(blob);
-      link.download = name;
-      link.click();
-      URL.revokeObjectURL(link.href);
+      await download(`/v1/sessions/${state.session.id}/artifacts/${name}`, name);
+      toast("recording saved", "ok");
     }
-  } catch (err) { $("#tap-info").textContent = err.message; }
+  } catch (err) { toast(err.message, "err"); }
 });
 
-$("#fps").addEventListener("change", (e) => {
-  state.fps = Number(e.target.value);
-  if (state.session && state.session.status === "ready") startStream();
+$("#fps").addEventListener("input", (evt) => {
+  state.fps = Number(evt.target.value);
+  $("#fps-out").textContent = state.fps;
 });
+$("#fps").addEventListener("change", () => { if (ready()) startStream(); });
 
-// ── panel actions ──────────────────────────────────────────────────────────
+$("#zoom-in").addEventListener("click", () => setZoom("in"));
+$("#zoom-out").addEventListener("click", () => setZoom("out"));
+$("#zoom-fit").addEventListener("click", () => setZoom("fit"));
+$("#zoom-1").addEventListener("click", () => setZoom("1"));
+
+// ── panel ──────────────────────────────────────────────────────────────────
 document.querySelectorAll(".tab").forEach((tab) => {
   tab.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === tab));
-    for (const name of ["new", "tree", "logs", "caps"]) {
-      $(`#tab-${name}`).hidden = name !== tab.dataset.tab;
-    }
+    document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("is-active", t === tab));
+    document.querySelectorAll(".tab-body").forEach((b) => {
+      b.classList.toggle("is-active", b.id === `tab-${tab.dataset.tab}`);
+    });
   });
 });
+
+async function pollUntilReady(id) {
+  for (let i = 0; i < 240; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    try {
+      const { session } = await api("GET", `/v1/sessions/${id}`);
+      $("#start-status").textContent = `${session.id} · ${session.status}` +
+        (session.error ? ` — ${session.error.message}` : "");
+      if (session.status === "ready") { attach(session); refreshSessions(); return; }
+      if (session.status === "failed" || session.status === "stopped") {
+        toast(`session ${session.status}`, "err");
+        return;
+      }
+    } catch (err) {
+      $("#start-status").textContent = err.message;
+      return;
+    }
+  }
+}
 
 $("#btn-start").addEventListener("click", async () => {
   const body = {
@@ -261,23 +376,14 @@ $("#btn-start").addEventListener("click", async () => {
   if ($("#bundle").value) body.bundle_id = $("#bundle").value;
   $("#start-status").textContent = "starting…";
   try {
-    const { session } = await api("POST", "/v1/sessions?wait=1", body);
-    $("#start-status").textContent = `session ${session.id} ${session.status}`;
+    const { session } = await api("POST", "/v1/sessions", body);
+    $("#start-status").textContent = `${session.id} · ${session.status}`;
     pollUntilReady(session.id);
   } catch (err) {
     $("#start-status").textContent = err.message;
+    toast(err.message, "err");
   }
 });
-
-async function pollUntilReady(id) {
-  for (let i = 0; i < 240; i++) {
-    const { session } = await api("GET", `/v1/sessions/${id}`);
-    $("#start-status").textContent = `${session.status}${session.error ? ": " + session.error.message : ""}`;
-    if (session.status === "ready") { attach(session); return; }
-    if (session.status === "failed" || session.status === "stopped") return;
-    await new Promise((r) => setTimeout(r, 2000));
-  }
-}
 
 $("#btn-stop").addEventListener("click", async () => {
   if (!state.session) return;
@@ -285,42 +391,67 @@ $("#btn-stop").addEventListener("click", async () => {
     await api("DELETE", `/v1/sessions/${state.session.id}`);
     detach();
     refreshSessions();
-  } catch (err) { setStatus(err.message); }
+    toast("session stopped", "ok");
+  } catch (err) { toast(err.message, "err"); }
 });
 
 $("#btn-tree").addEventListener("click", async () => {
   try {
-    const { result } = await op("get_ui_tree", { all: true });
-    $("#tree-out").textContent = JSON.stringify(result, null, 2).slice(0, 40000);
+    const result = await op("get_ui_tree", { all: true });
+    $("#tree-out").textContent = JSON.stringify(result, null, 2).slice(0, 60000);
   } catch (err) { $("#tree-out").textContent = err.message; }
 });
 
 $("#btn-logs").addEventListener("click", async () => {
   try {
     const seconds = Number($("#log-seconds").value) || 30;
-    const { result } = await op("get_logs", { seconds, limit: 200 });
+    const result = await op("get_logs", { seconds, limit: 200 });
     $("#logs-out").textContent = (result.lines || []).join("\n") || "(no lines)";
   } catch (err) { $("#logs-out").textContent = err.message; }
 });
 
+async function loadCaps() {
+  if (!state.session) return;
+  try {
+    const { operations } = await api("GET", `/v1/sessions/${state.session.id}/ops`);
+    const list = $("#caps-out");
+    list.innerHTML = "";
+    for (const [name, meta] of Object.entries(operations).sort()) {
+      const li = document.createElement("li");
+      const mark = document.createElement("span");
+      mark.className = meta.supported ? "yes" : "no";
+      mark.textContent = meta.supported ? "✔" : "✕";
+      const label = document.createElement("span");
+      label.textContent = name;
+      li.append(mark, label);
+      const note = meta.note || meta.reason;
+      if (note) {
+        const small = document.createElement("span");
+        small.className = "note";
+        small.textContent = ` — ${note}`;
+        li.appendChild(small);
+      }
+      list.appendChild(li);
+    }
+  } catch (err) { toast(err.message, "err"); }
+}
+
 $("#btn-caps").addEventListener("click", loadCaps);
-$("#session-select").addEventListener("change", async (e) => {
-  const { session } = await api("GET", `/v1/sessions/${e.target.value}`);
+$("#session-select").addEventListener("change", async (evt) => {
+  const { session } = await api("GET", `/v1/sessions/${evt.target.value}`);
   attach(session);
 });
 
+// ── boot ───────────────────────────────────────────────────────────────────
+$("#fps-out").textContent = state.fps;
 refreshSessions();
 setInterval(() => {
-  if (state.session) {
-    api("GET", `/v1/sessions/${state.session.id}`)
-      .then(({ session }) => {
-        if (session.status !== "ready" && state.session.status === "ready") {
-          attach(session);
-          refreshSessions();
-        }
-      })
-      .catch(() => {});
-  } else {
-    refreshSessions();
-  }
+  if (!state.session) { refreshSessions(); return; }
+  api("GET", `/v1/sessions/${state.session.id}`)
+    .then(({ session }) => {
+      const wasReady = state.session.status === "ready";
+      if (session.status !== state.session.status) attach(session);
+      if (wasReady && session.status !== "ready") refreshSessions();
+    })
+    .catch(() => {});
 }, 5000);

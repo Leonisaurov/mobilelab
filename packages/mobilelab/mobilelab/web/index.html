@@ -2,92 +2,127 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>MobileLab</title>
 <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-<header class="top">
-  <div class="brand"><span class="dot"></span> MobileLab</div>
-  <div class="session-bar">
-    <select id="session-select" title="Active session"></select>
+<header class="topbar">
+  <div class="brand"><span class="pulse" id="pulse"></span> MobileLab</div>
+
+  <div class="session-picker">
+    <select id="session-select" aria-label="Active session"></select>
     <span id="session-meta" class="meta">no session</span>
     <span id="countdown" class="countdown" hidden></span>
   </div>
-  <button id="btn-stop" class="ghost danger" disabled>Stop session</button>
+
+  <div class="topbar-actions">
+    <span id="fps-badge" class="badge" hidden></span>
+    <button id="btn-stop" class="btn btn-danger" disabled>Stop</button>
+  </div>
 </header>
 
-<main class="layout">
+<main class="shell">
   <section class="stage">
-    <div class="screen-wrap" id="screen-wrap">
-      <img id="screen" alt="device screen" draggable="false" hidden>
-      <div id="stage-empty" class="empty">
-        <p>No live session.</p>
-        <p class="hint">Start one below, or connect from the CLI / MCP server.</p>
+    <div class="stage-tools">
+      <div class="zoom">
+        <button id="zoom-out" class="btn btn-icon" title="Zoom out">−</button>
+        <span id="zoom-label" class="zoom-label">fit</span>
+        <button id="zoom-in" class="btn btn-icon" title="Zoom in">+</button>
+        <button id="zoom-fit" class="btn btn-ghost" title="Fit to window">Fit</button>
+        <button id="zoom-1" class="btn btn-ghost" title="Actual pixels">1:1</button>
+      </div>
+      <span id="tap-info" class="meta"></span>
+    </div>
+
+    <div class="screen-viewport" id="viewport">
+      <div class="screen-holder" id="holder">
+        <img id="screen" alt="device screen" draggable="false" hidden>
+        <div id="stage-empty" class="empty">
+          <div class="empty-icon">▢</div>
+          <p>No live session</p>
+          <p class="hint">Start one from the panel, or from the CLI / MCP server.</p>
+        </div>
       </div>
     </div>
 
-    <div class="controls">
-      <div class="row">
-        <button data-key="home">Home</button>
-        <button data-key="lock">Lock</button>
-        <button data-key="volume_up">Vol +</button>
-        <button data-key="volume_down">Vol −</button>
-        <button id="btn-rotate">Rotate</button>
-        <button id="btn-shot">Screenshot</button>
-        <button id="btn-record" class="rec">● Record</button>
+    <div class="device-bar">
+      <div class="device-keys">
+        <button class="btn" data-key="home">Home</button>
+        <button class="btn" data-key="lock">Lock</button>
+        <button class="btn" data-key="volume_up">Vol +</button>
+        <button class="btn" data-key="volume_down">Vol −</button>
+        <button id="btn-rotate" class="btn">Rotate</button>
       </div>
-      <div class="row">
-        <input id="text-input" placeholder="Type text, then Enter to send" autocomplete="off">
-        <button id="btn-type">Send</button>
+      <span class="divider"></span>
+      <div class="device-keys">
+        <button id="btn-shot" class="btn">Screenshot</button>
+        <button id="btn-record" class="btn btn-rec">● Record</button>
       </div>
-      <div class="row">
-        <label class="fps">Stream fps <input id="fps" type="range" min="1" max="15" value="8"></label>
-        <span id="tap-info" class="meta"></span>
+      <div class="typing">
+        <input id="text-input" placeholder="Type into the device, Enter to send" autocomplete="off">
+        <button id="btn-type" class="btn btn-primary">Send</button>
       </div>
     </div>
   </section>
 
   <aside class="panel">
-    <div class="tabs">
-      <button class="tab active" data-tab="new">New session</button>
+    <nav class="tabs">
+      <button class="tab is-active" data-tab="session">Session</button>
       <button class="tab" data-tab="tree">UI tree</button>
       <button class="tab" data-tab="logs">Logs</button>
       <button class="tab" data-tab="caps">Capabilities</button>
-    </div>
+    </nav>
 
-    <div class="tab-body" id="tab-new">
-      <label>Platform
-        <select id="platform"><option value="ios">iOS</option><option value="android">Android</option></select>
-      </label>
+    <div class="tab-body is-active" id="tab-session">
+      <div class="field-row">
+        <label>Platform
+          <select id="platform"><option value="ios">iOS</option><option value="android">Android</option></select>
+        </label>
+        <label>Lifetime <input id="ttl" value="20m"></label>
+      </div>
       <label>Device <input id="device" placeholder="iPhone 17 / pixel_7"></label>
       <label>Runtime <input id="runtime" placeholder="auto"></label>
-      <label>Session lifetime <input id="ttl" value="20m"></label>
-      <label>App path on runner <input id="app" placeholder="optional: /path/to/App.app"></label>
+      <label>App on runner <input id="app" placeholder="optional: /path/to/App.app"></label>
       <label>Bundle id <input id="bundle" placeholder="optional: com.acme.app"></label>
-      <button id="btn-start" class="primary">Start session</button>
+      <button id="btn-start" class="btn btn-primary btn-block">Start session</button>
       <p id="start-status" class="meta"></p>
+
+      <div class="card">
+        <h4>Stream</h4>
+        <label class="slider">Frames per second <output id="fps-out">8</output>
+          <input id="fps" type="range" min="1" max="15" step="1" value="8">
+        </label>
+        <p class="hint">Lower fps means less bandwidth. The device itself is not affected.</p>
+      </div>
+
+      <div class="card">
+        <h4>This session</h4>
+        <dl id="session-facts" class="facts"><dt>—</dt><dd>no session</dd></dl>
+      </div>
     </div>
 
-    <div class="tab-body" id="tab-tree" hidden>
-      <button id="btn-tree" class="ghost">Refresh</button>
+    <div class="tab-body" id="tab-tree">
+      <button id="btn-tree" class="btn btn-block">Refresh tree</button>
       <pre id="tree-out" class="mono"></pre>
     </div>
 
-    <div class="tab-body" id="tab-logs" hidden>
-      <div class="row">
-        <button id="btn-logs" class="ghost">Fetch logs</button>
-        <input id="log-seconds" type="number" value="30" min="5" max="600" class="narrow">
+    <div class="tab-body" id="tab-logs">
+      <div class="field-row">
+        <label>Seconds <input id="log-seconds" type="number" value="30" min="5" max="600"></label>
+        <button id="btn-logs" class="btn">Fetch</button>
       </div>
       <pre id="logs-out" class="mono"></pre>
     </div>
 
-    <div class="tab-body" id="tab-caps" hidden>
-      <button id="btn-caps" class="ghost">Refresh</button>
+    <div class="tab-body" id="tab-caps">
+      <button id="btn-caps" class="btn btn-block">Refresh</button>
       <ul id="caps-out" class="caps"></ul>
     </div>
   </aside>
 </main>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
 <script src="/static/app.js"></script>
 </body>
 </html>

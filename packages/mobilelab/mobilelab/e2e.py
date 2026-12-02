@@ -179,6 +179,44 @@ def wait_ready(http: HttpClient, sid: str, timeout: float = 600) -> Dict[str, An
     raise Failure(f"session not ready after {timeout}s: {last.get('status')}")
 
 
+def count_stream_frames(server: str, token: str, sid: str, seconds: float = 6.0):
+    """Read the MJPEG relay for `seconds` and count JPEG frames in it."""
+    import http.client
+    import urllib.parse
+    parsed = urllib.parse.urlparse(server)
+    if parsed.scheme == "https":
+        conn = http.client.HTTPSConnection(parsed.hostname or "127.0.0.1", parsed.port, timeout=5)
+    else:
+        conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port, timeout=5)
+    path = f"/v1/sessions/{sid}/stream.mjpeg?fps=5"
+    frames, payload, status = 0, 0, 0
+    try:
+        conn.request("GET", path, headers={"Authorization": f"Bearer {token}"})
+        resp = conn.getresponse()
+        status = resp.status
+        if status != 200:
+            return 0, 0, status
+        deadline = time.time() + seconds
+        buffer = b""
+        while time.time() < deadline:
+            chunk = resp.read(8192)
+            if not chunk:
+                break
+            buffer += chunk
+            payload += len(chunk)
+            frames = buffer.count(b"\xff\xd8\xff")
+            if len(buffer) > 2_000_000:
+                buffer = buffer[-1_000_000:]
+    except Exception as exc:  # noqa: BLE001 - the read is best-effort by design
+        print(f"  note: stream read stopped early: {exc}", flush=True)
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+    return frames, payload, status
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="MobileLab end-to-end verification")
     parser.add_argument("--server", required=True)
@@ -354,18 +392,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 report.fail("auth_rejects_bad_token", f"unexpected status {exc.status}")
 
-        # 7) live stream must carry real frames
+        # 7) live stream must carry real frames.
+        # Read with a bounded socket loop: the stream never ends, so `read()` on
+        # it can only ever time out — which is what produced "0 frames" earlier
+        # even when the relay was fine.
         t = time.time()
-        frames = 0
-        try:
-            status, payload, headers = http.request("GET", f"/v1/sessions/{sid}/stream.mjpeg?fps=5",
-                                                    timeout=8)
-            frames = payload.count(b"\xff\xd8\xff")
-        except Exception as exc:  # noqa: BLE001 - short-lived stream read
-            print(f"  note: stream read ended early: {exc}", flush=True)
+        frames, stream_bytes, stream_status = count_stream_frames(
+            args.server, args.token, sid, seconds=6)
         if frames == 0:
-            print("  warn: no JPEG frames captured in the 6s window", flush=True)
-        report.ok("stream_frames", {"jpeg_frames": frames}, round(time.time() - t, 2))
+            print(f"  warn: no frames in 6s (status={stream_status}, "
+                  f"bytes={stream_bytes})", flush=True)
+        report.ok("stream_frames", {"jpeg_frames": frames, "bytes": stream_bytes,
+                                    "http_status": stream_status},
+                  round(time.time() - t, 2))
 
         session = client.session()
         report.ok("artifacts", {"files": session.get("artifacts"),

@@ -486,6 +486,9 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_body()
             self._json(200, d.run_op(session, body))
             return
+        if rest == "/stream.probe" and method == "GET":
+            self._json(200, d.probe_stream(session, float((query.get("seconds") or ["4"])[0])))
+            return
         if rest == "/stream.mjpeg" and method == "GET":
             d.relay_stream(session, self, fps=float((query.get("fps") or [session.cfg.max_fps])[0]))
             return
@@ -707,6 +710,38 @@ class Daemon:
         finally:
             session.metrics["stream_clients"] = max(0, session.metrics["stream_clients"] - 1)
             handler.close_connection = True
+
+    def probe_stream(self, session: Session, seconds: float = 4.0) -> Dict[str, Any]:
+        """Bounded read of the device stream — tells a real relay from a silent one."""
+        backend = session.backend
+        if not backend or session.status != "ready":
+            raise Conflict(f"session is {session.status}")
+        started = time.time()
+        deadline = started + max(0.5, min(seconds, 20.0))
+        frames = 0
+        total = 0
+        first_frame_at: Optional[float] = None
+        content_type = None
+        try:
+            for frame in backend.stream_frames():
+                frames += 1
+                total += len(frame.payload)
+                content_type = frame.content_type
+                if first_frame_at is None:
+                    first_frame_at = time.time()
+                if time.time() >= deadline:
+                    break
+        except MobileLabError as exc:
+            return {"frames": frames, "bytes": total, "error": exc.message,
+                    "seconds": round(time.time() - started, 2)}
+        return {
+            "frames": frames,
+            "bytes": total,
+            "content_type": content_type,
+            "first_frame_seconds": round(first_frame_at - started, 2) if first_frame_at else None,
+            "seconds": round(time.time() - started, 2),
+            "avg_fps": round(frames / max(0.001, time.time() - started), 2),
+        }
 
     def thumbnail(self, session: Session) -> bytes:
         backend = session.backend

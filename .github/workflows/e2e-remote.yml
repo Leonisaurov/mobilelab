@@ -1,0 +1,217 @@
+name: e2e-remote
+
+# Proves the thing that actually matters: a client on one runner drives a device
+# on a *different* runner, over the public internet, with authentication.
+#
+#   job session (macos-26)  boots iOS, publishes the API through a quick tunnel,
+#                           uploads its connection bundle mid-run, then holds.
+#   job client (ubuntu)     polls for that bundle, then runs the full E2E script
+#                           from a machine that has no Xcode and no simulator.
+#
+# The token travels in a job-scoped artifact of this run only; the session dies
+# with the job.
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Device platform to prove
+        type: choice
+        options: [ios, android]
+        default: ios
+      ttl:
+        description: How long the session stays up
+        type: string
+        default: "14m"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  session:
+    runs-on: ${{ inputs.platform == 'ios' && 'macos-26' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        if: inputs.platform == 'ios'
+        with:
+          node-version: 22
+
+      - name: Install serve-sim
+        if: inputs.platform == 'ios'
+        run: npm i -g serve-sim@0.1.50-beta.189
+
+      - name: Enable KVM
+        if: inputs.platform == 'android'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install emulator runtime libraries
+        if: inputs.platform == 'android'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libpulse0 libnss3 libx11-6 libxcomposite1 libxcursor1 libxi6 \
+            libxtst6 libxrandr2 libgl1 libglu1-mesa libxdamage1 libgbm1
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+
+      - name: Start session in the background
+        env:
+          MODE: interactive
+          PLATFORM: ${{ inputs.platform }}
+          TTL: ${{ inputs.ttl }}
+          RUN_TUNNEL: "1"
+          RUN_E2E: "0"
+          FPS: "6"
+        run: |
+          chmod +x bin/mobilelab scripts/*.sh
+          nohup bash scripts/run-session.sh > session.log 2>&1 &
+          echo $! > session.pid
+          echo "session runner pid $(cat session.pid)"
+
+      - name: Wait for the session to publish a tunnel
+        id: ready
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 150); do
+            if [ -f runs/client.json ]; then
+              sid=$(python3 -c "
+          import json
+          print(json.load(open('runs/client.json')).get('session', ''))" 2>/dev/null || true)
+              if grep -q '"status": "ready"' runs/start.json 2>/dev/null; then
+                echo "session ready after ${i}0s"
+                break
+              fi
+            fi
+            sleep 10
+          done
+          python3 - <<'PY'
+          import json, os, sys
+          try:
+              bundle = json.load(open("runs/client.json"))
+          except Exception as exc:
+              print(f"no connection bundle: {exc}"); sys.exit(1)
+          print(f"url={bundle['base_url']}")
+          PY
+
+      - name: Publish connection bundle for the client job
+        uses: actions/upload-artifact@v4
+        with:
+          name: ml-connection-${{ github.run_id }}
+          path: runs/client.json
+          retention-days: 1
+
+      - name: Keep the session alive until the client finishes
+        run: |
+          set -euo pipefail
+          # The client job signals completion by uploading this marker artifact.
+          deadline=$(( $(date +%s) + 600 ))
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            if gh run download "$GITHUB_RUN_ID" -n "ml-client-done-$GITHUB_RUN_ID" -D /tmp/done >/dev/null 2>&1; then
+              echo "client finished"; break
+            fi
+            sleep 15
+          done
+          echo "stopping session"
+          kill -TERM "$(cat session.pid)" 2>/dev/null || true
+          wait "$(cat session.pid)" 2>/dev/null || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload session evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-remote-session-${{ github.run_id }}
+          path: |
+            runs/
+            session.log
+          if-no-files-found: warn
+
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Wait for the connection bundle
+        id: bundle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 60); do
+            if gh run download "$GITHUB_RUN_ID" -n "ml-connection-$GITHUB_RUN_ID" -D /tmp/conn >/dev/null 2>&1; then
+              echo "got connection bundle"; break
+            fi
+            sleep 10
+          done
+          test -f /tmp/conn/client.json || { echo "no bundle received"; exit 1; }
+          URL=$(python3 -c "import json;print(json.load(open('/tmp/conn/client.json'))['base_url'])")
+          TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/conn/client.json'))['token'])")
+          echo "::add-mask::$TOKEN"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+          echo "remote API: $URL"
+
+      - name: Unauthenticated request must be refused
+        env:
+          URL: ${{ steps.bundle.outputs.url }}
+        run: |
+          set -euo pipefail
+          code=$(curl -s -o /tmp/unauth.json -w '%{http_code}' -m 30 "$URL/v1/capabilities")
+          echo "unauthenticated status: $code"
+          cat /tmp/unauth.json; echo
+          [ "$code" = "401" ] || { echo "expected 401"; exit 1; }
+          code=$(curl -s -o /dev/null -w '%{http_code}' -m 30 -H "Authorization: Bearer wrong-token" "$URL/v1/capabilities")
+          echo "wrong-token status: $code"
+          [ "$code" = "401" ] || { echo "expected 401"; exit 1; }
+
+      - name: Run the end-to-end suite from this machine
+        env:
+          URL: ${{ steps.bundle.outputs.url }}
+          TOKEN: ${{ steps.bundle.outputs.token }}
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          set -uo pipefail
+          export PYTHONPATH=packages/mobilelab
+          python3 -m mobilelab.cli connect "$URL" --token "$TOKEN" || true
+          python3 -m mobilelab.cli sessions
+          python3 -m mobilelab.e2e --server "$URL" --token "$TOKEN" \
+            --platform "$PLATFORM" --report client-e2e.json
+          rc=$?
+          python3 -m mobilelab.cli screenshot -o remote-shot.png || true
+          exit $rc
+
+      - name: Signal the session job that we are done
+        if: always()
+        run: echo "marker" > /tmp/ml-client-done.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ml-client-done-${{ github.run_id }}
+          path: /tmp/ml-client-done.txt
+          retention-days: 1
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-remote-client-${{ github.run_id }}
+          path: |
+            client-e2e.json
+            remote-shot.png
+          if-no-files-found: warn

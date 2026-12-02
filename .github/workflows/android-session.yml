@@ -121,6 +121,15 @@ jobs:
             ~/.android/avd
           key: avd-${{ inputs.api_level }}-${{ inputs.device }}-${{ runner.os }}
 
+      - name: Install emulator runtime libraries
+        run: |
+          set -euo pipefail
+          # The emulator binaries link against these; the hosted image omits them.
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libpulse0 libnss3 libx11-6 libxcomposite1 libxcursor1 libxi6 \
+            libxtst6 libxrandr2 libgl1 libglu1-mesa libxdamage1 libgbm1
+
       - name: Install emulator + system image
         run: |
           set -euo pipefail

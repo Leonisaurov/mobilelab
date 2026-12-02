@@ -202,13 +202,16 @@ class AndroidBackend(Backend):
         args = [
             self.emulator_bin, "-avd", self.avd_name,
             "-port", str(port),
-            "-no-window" if self.cfg.headless else "-no-snapshot-save",
-            "-no-audio", "-no-boot-anim",
+            "-no-audio", "-no-boot-anim", "-no-metrics",
             "-gpu", "swiftshader_indirect",
             "-camera-back", "none", "-camera-front", "none",
             "-netdelay", "none", "-netspeed", "full",
-            "-no-snapshot-save",
         ]
+        # Headless CI must not try to open a window, and must not persist a
+        # snapshot that a later run would boot from (that makes runs non-reproducible).
+        if self.cfg.headless:
+            args.append("-no-window")
+        args.append("-no-snapshot-save")
         if self.cfg.memory_mb:
             args += ["-memory", str(int(self.cfg.memory_mb))]
         if wipe:
@@ -673,18 +676,11 @@ class AndroidBackend(Backend):
                 proc = self._adb("exec-out", "screencap", "-p", timeout=30, check=False)
                 payload = proc.stdout or b""
                 if payload.startswith(b"\x89PNG"):
-                    yield Frame(jpeg=self._png_to_jpeg_marker(payload) or payload, at=time.time())
+                    # Android returns PNG; the relay advertises image/png per frame,
+                    # so no re-encoding (and no quality loss) is involved.
+                    yield Frame(payload=payload, at=time.time(), content_type="image/png")
             except MobileLabError:
                 time.sleep(1.0)
             elapsed = time.time() - started
             if elapsed < interval:
                 time.sleep(interval - elapsed)
-
-    @staticmethod
-    def _png_to_jpeg_marker(payload: bytes) -> bytes:
-        """Android returns PNG; the relay layer re-labels content types per frame.
-
-        We keep the PNG bytes untouched (no re-encode without a codec library) and
-        let the relay advertise `image/png` so browsers still render the frames.
-        """
-        return b""

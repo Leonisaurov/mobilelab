@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MobileLab</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="dot"></span> MobileLab</div>
+  <div class="session-bar">
+    <select id="session-select" title="Active session"></select>
+    <span id="session-meta" class="meta">no session</span>
+    <span id="countdown" class="countdown" hidden></span>
+  </div>
+  <button id="btn-stop" class="ghost danger" disabled>Stop session</button>
+</header>
+
+<main class="layout">
+  <section class="stage">
+    <div class="screen-wrap" id="screen-wrap">
+      <img id="screen" alt="device screen" draggable="false" hidden>
+      <div id="stage-empty" class="empty">
+        <p>No live session.</p>
+        <p class="hint">Start one below, or connect from the CLI / MCP server.</p>
+      </div>
+    </div>
+
+    <div class="controls">
+      <div class="row">
+        <button data-key="home">Home</button>
+        <button data-key="lock">Lock</button>
+        <button data-key="volume_up">Vol +</button>
+        <button data-key="volume_down">Vol −</button>
+        <button id="btn-rotate">Rotate</button>
+        <button id="btn-shot">Screenshot</button>
+        <button id="btn-record" class="rec">● Record</button>
+      </div>
+      <div class="row">
+        <input id="text-input" placeholder="Type text, then Enter to send" autocomplete="off">
+        <button id="btn-type">Send</button>
+      </div>
+      <div class="row">
+        <label class="fps">Stream fps <input id="fps" type="range" min="1" max="15" value="8"></label>
+        <span id="tap-info" class="meta"></span>
+      </div>
+    </div>
+  </section>
+
+  <aside class="panel">
+    <div class="tabs">
+      <button class="tab active" data-tab="new">New session</button>
+      <button class="tab" data-tab="tree">UI tree</button>
+      <button class="tab" data-tab="logs">Logs</button>
+      <button class="tab" data-tab="caps">Capabilities</button>
+    </div>
+
+    <div class="tab-body" id="tab-new">
+      <label>Platform
+        <select id="platform"><option value="ios">iOS</option><option value="android">Android</option></select>
+      </label>
+      <label>Device <input id="device" placeholder="iPhone 17 / pixel_7"></label>
+      <label>Runtime <input id="runtime" placeholder="auto"></label>
+      <label>Session lifetime <input id="ttl" value="20m"></label>
+      <label>App path on runner <input id="app" placeholder="optional: /path/to/App.app"></label>
+      <label>Bundle id <input id="bundle" placeholder="optional: com.acme.app"></label>
+      <button id="btn-start" class="primary">Start session</button>
+      <p id="start-status" class="meta"></p>
+    </div>
+
+    <div class="tab-body" id="tab-tree" hidden>
+      <button id="btn-tree" class="ghost">Refresh</button>
+      <pre id="tree-out" class="mono"></pre>
+    </div>
+
+    <div class="tab-body" id="tab-logs" hidden>
+      <div class="row">
+        <button id="btn-logs" class="ghost">Fetch logs</button>
+        <input id="log-seconds" type="number" value="30" min="5" max="600" class="narrow">
+      </div>
+      <pre id="logs-out" class="mono"></pre>
+    </div>
+
+    <div class="tab-body" id="tab-caps" hidden>
+      <button id="btn-caps" class="ghost">Refresh</button>
+      <ul id="caps-out" class="caps"></ul>
+    </div>
+  </aside>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

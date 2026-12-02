@@ -267,14 +267,24 @@ def cmd_start(args) -> int:
         body["max_fps"] = args.fps
     body["recording"] = bool(args.recording)
     http = client(args)
-    wait = args.wait if args.wait is not None else 300
-    payload = http.json("POST", f"/v1/sessions?wait={wait}", body=body,
-                        timeout=wait + 120)
+    wait = 300.0 if args.wait is None else float(args.wait)
+    # Never hold one request open for the whole boot: a device can take minutes,
+    # and any proxy in front of the API (a quick tunnel, for instance) will cut
+    # a long request off. Create, then poll.
+    payload = http.json("POST", "/v1/sessions", body=body, timeout=60)
     session = payload["session"]
+    deadline = time.time() + wait
+    while wait > 0 and session["status"] in ("creating", "booting") and time.time() < deadline:
+        time.sleep(2.0)
+        session = http.json("GET", f"/v1/sessions/{session['id']}", timeout=60)["session"]
     out = Out(args.json)
     out.emit({"session": session})
-    if args.json:
-        print(json.dumps({"session_id": session["id"], "status": session["status"]}))
+    if session["status"] == "failed":
+        err = session.get("error") or {}
+        raise MobileLabError(
+            f"session failed: {err.get('error')}: {err.get('message')}",
+            code=err.get("error", "device_error"),
+            status=err.get("status", 502), detail=err.get("detail"))
     return EXIT_OK if session["status"] == "ready" else EXIT_STATE
 
 

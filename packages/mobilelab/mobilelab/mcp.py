@@ -193,6 +193,7 @@ class Server:
 
     # ── handlers ────────────────────────────────────────────────────────────
     def _start(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        import time as _time
         body: Dict[str, Any] = {"platform": args["platform"]}
         for key in ("device", "runtime", "ttl"):
             if args.get(key):
@@ -201,7 +202,13 @@ class Server:
             body["bundle_id"] = args["bundle_id"]
         if args.get("app_path"):
             body["app"] = args["app_path"]
-        return self.http.json("POST", "/v1/sessions?wait=420", body=body, timeout=600)
+        payload = self.http.json("POST", "/v1/sessions", body=body, timeout=60)
+        session = payload["session"]
+        deadline = _time.time() + 420
+        while session["status"] in ("creating", "booting") and _time.time() < deadline:
+            _time.sleep(2)
+            session = self.http.json("GET", f"/v1/sessions/{session['id']}")["session"]
+        return {"session": session}
 
     def _screenshot(self, args: Dict[str, Any]) -> List[Dict[str, Any]]:
         sid = self._session(args.get("session_id"))

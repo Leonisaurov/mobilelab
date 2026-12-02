@@ -1,0 +1,86 @@
+name: ci
+
+# Fast, device-free checks. Device behaviour is proven by the session workflows,
+# which run real simulators/emulators — see docs/EVIDENCE.md.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Syntax + import check
+        run: |
+          python3 -m compileall -q packages/mobilelab/mobilelab
+          PYTHONPATH=packages/mobilelab python3 -c "
+          import mobilelab.daemon, mobilelab.cli, mobilelab.e2e, mobilelab.mcp
+          import mobilelab.ios, mobilelab.android, mobilelab.tunnel, mobilelab.wsclient
+          print('imports ok')"
+      - name: Unit tests (control plane)
+        run: python3 -m unittest discover -s tests/unit -v
+      - name: CLI smoke test
+        run: |
+          chmod +x bin/mobilelab
+          ./bin/mobilelab --help > /dev/null
+          ./bin/mobilelab --version
+          # An unreachable server must fail with a documented exit code, not a traceback
+          set +e
+          ./bin/mobilelab --server http://127.0.0.1:1 --token x sessions > /dev/null 2>&1
+          rc=$?
+          set -e
+          [ "$rc" -eq 8 ] || { echo "expected exit 8 (device/connection error), got $rc"; exit 1; }
+      - name: MCP server protocol test
+        run: |
+          cat > /tmp/mcp_probe.py <<'PY'
+          import json, subprocess
+          probe = subprocess.Popen(
+              ["python3", "-m", "mobilelab.mcp", "--server", "http://127.0.0.1:1", "--token", "x"],
+              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+              env={**__import__("os").environ, "PYTHONPATH": "packages/mobilelab"})
+          def call(msg):
+              probe.stdin.write(json.dumps(msg) + "\n"); probe.stdin.flush()
+              return json.loads(probe.stdout.readline())
+          init = call({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                       "params": {"protocolVersion": "2025-06-18", "capabilities": {}}})
+          assert init["result"]["serverInfo"]["name"] == "mobilelab", init
+          tools = call({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+          names = {t["name"] for t in tools["result"]["tools"]}
+          assert "mobilelab_screenshot" in names and len(names) >= 15, names
+          probe.kill()
+          print("mcp ok:", len(names), "tools")
+          PY
+          python3 /tmp/mcp_probe.py
+
+  workflow-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate YAML syntax
+        run: |
+          python3 - <<'PY'
+          import glob, sys
+          try:
+              import yaml
+          except ImportError:
+              print("pyyaml unavailable; skipping"); sys.exit(0)
+          bad = 0
+          for path in glob.glob(".github/workflows/*.yml"):
+              try:
+                  yaml.safe_load(open(path))
+              except Exception as exc:
+                  print(f"INVALID {path}: {exc}"); bad += 1
+          sys.exit(1 if bad else 0)
+          PY

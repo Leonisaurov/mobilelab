@@ -305,16 +305,19 @@ class IOSBackend(Backend):
             except Exception as exc:  # noqa: BLE001 - a probe must never break boot
                 self.log(f"route probe {name} failed: {exc}")
                 routes[name] = False
-        # /stream.avcc is an endless binary stream: read a few bytes and let go,
-        # because a normal request would block until the session ends.
+        # /stream.avcc is an endless binary stream that may stay silent until the
+        # encoder produces its first chunk, so trust the response status and close
+        # immediately — reading here would mark a working route as missing.
+        import urllib.error
         import urllib.request
         try:
             resp = urllib.request.urlopen(
                 urllib.request.Request(f"{self.http.base_url}{self.base}/stream.avcc"),
                 timeout=6)
-            head = resp.read(32)
+            routes["avcc"] = resp.status == 200
             resp.close()
-            routes["avcc"] = len(head) > 0
+        except urllib.error.HTTPError as exc:
+            routes["avcc"] = exc.code not in (404, 501)
         except Exception as exc:  # noqa: BLE001
             self.log(f"route probe avcc failed: {exc}")
             routes["avcc"] = False

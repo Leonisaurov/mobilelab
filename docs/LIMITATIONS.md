@@ -5,6 +5,17 @@ Nothing here is a placeholder for something that secretly works.
 
 ## Streaming
 
+- **The device layer produces ~3.5–3.7 fps on a hosted runner.** Measured with
+  `POST /v1/sessions/{id}/stream.probe?seconds=5`, which reads serve-sim directly
+  and bypasses the network: 18 frames in 5.31 s and 19 in 5.17 s for MJPEG, 3.7 fps
+  for H.264. This is the ceiling for interactivity: a tap is visible in ~1.5 s
+  (0.4 s of it is network round trip).
+  *Fix path:* nothing on the wire; the capture side would have to change (lower
+  resolution, a different capture path inside serve-sim). Untested.
+- **iOS uses H.264 by default, MJPEG as fallback.** `/stream.avcc` costs 2.8× less
+  bandwidth in motion (222 vs 615 KB/s) and decodes with WebCodecs onto a canvas.
+  The client falls back to MJPEG automatically if the route is missing, the browser
+  has no `VideoDecoder`, or the decoder errors.
 - **Android live stream is ~1–4 fps.** Frames come from `adb exec-out screencap -p`
   (a full-screen PNG capture, ~150–400 ms each). It is real device pixels and it
   is enough for an agent to check layout, but it is not interactive video.
@@ -13,16 +24,17 @@ Nothing here is a placeholder for something that secretly works.
   *Fix path:* push scrcpy-server and relay its H.264 elementary stream, or run
   ws-scrcpy behind the same auth gate. Both add a binary/jar and a decoder stack;
   neither was adopted because verification-grade streaming does not need it.
-- **iOS live stream is MJPEG at the relay's fps cap (default 8).** serve-sim
-  itself pushes 60 fps and can stream H.264 (`--codec auto`) to its own viewer;
-  the unified relay uses MJPEG because Android produces PNG and one code path was
-  worth more than peak fidelity. H.264 is available by opening the native viewer
-  (`serve-sim --tunnel` inside the session).
 - **No audio.** Neither platform's capture path carries audio; screen recording
   is video-only on both.
 
 ## iOS
 
+- **`simctl launch` can block on a cold simulator.** After installing a bundle a
+  few seconds after boot, `xcrun simctl launch --terminate-running-process` has
+  been observed to hang past 120 s while the app was in fact starting. `launch_app`
+  now retries with a longer budget, asks `launchctl` whether the process exists,
+  and a launch failure is recorded in `session.info.app_launch` instead of failing
+  the session. The fix is not yet verified on a runner.
 - **Simulator only.** Physical devices need usbmuxd/devicectl, pairing, and a
   signing identity; a hosted runner has none of it.
 - **Device `.ipa` cannot be installed.** `simctl install` takes simulator
@@ -69,6 +81,14 @@ Nothing here is a placeholder for something that secretly works.
 
 ## Infrastructure
 
+- **macOS jobs may never get a runner.** A `workflow_dispatch` iOS run can sit
+  `queued` for ~15 minutes and then be cancelled with zero steps executed, while a
+  Linux job launched in the same minute succeeds. Measured with the billing API on
+  2026-12-02: this repository had used **187 macOS 3-core minutes** (≈1870 of the
+  2000-minute monthly allowance, because macOS is charged at 10×), so a 15–25
+  minute session no longer fits and the job is dropped instead of failing loudly.
+  Check `GET /users/{user}/settings/billing/usage` (needs the `user` token scope)
+  before assuming a workflow bug.
 - **Cloudflare quick tunnels are rate-limited — per IP, including the relay's.**
   Provisioning a *new* quick tunnel several times within an hour returns
   `429 [10000] Tunnelstore request failed` from the runner's IP and, once that

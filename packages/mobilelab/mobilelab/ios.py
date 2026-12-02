@@ -372,7 +372,16 @@ class IOSBackend(Backend):
         if self.cfg.app:
             self.install_app(self.cfg.app)
         if self.cfg.bundle_id:
-            self.launch_app(self.cfg.bundle_id)
+            # A launch that does not come back must not destroy a session that is
+            # otherwise usable: the screenshots and the window still exist, and
+            # the caller can inspect what happened. Record it and carry on.
+            try:
+                self.info["app_launch"] = self.launch_app(self.cfg.bundle_id)
+            except MobileLabError as exc:
+                self.info["app_launch"] = {"bundle_id": self.cfg.bundle_id,
+                                           "error": exc.message,
+                                           "detail": exc.detail}
+                self.log(f"app {self.cfg.bundle_id} did not launch: {exc.message}")
         if self.cfg.recording:
             self.start_recording({})
 
@@ -744,12 +753,54 @@ class IOSBackend(Backend):
         extra = params.get("args") or []
         if isinstance(extra, list):
             args += [str(a) for a in extra]
-        out = run_text(args, timeout=120).strip()
+
+        # A cold simulator can spend minutes in SpringBoard: `simctl launch` then
+        # blocks past any sensible timeout while the app is in fact starting.
+        # Retry once with a longer budget, and after a timeout ask the device
+        # whether the process exists instead of reporting a failure we cannot
+        # substantiate.
+        out = ""
+        last_error: Optional[BaseException] = None
+        for attempt, timeout in enumerate((60.0, 180.0), start=1):
+            try:
+                out = run_text(args, timeout=timeout).strip()
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                self.log(f"launch attempt {attempt} for {bundle} did not return: {exc}")
+                pid_now = self._running_pid(bundle)
+                if pid_now is not None:
+                    return {"launched": bundle, "pid": pid_now, "output": out,
+                            "note": "simctl launch blocked but the process is running"}
+                time.sleep(3.0)
+
         pid = None
         match = re.search(r":\s*(\d+)\s*$", out)
         if match:
             pid = int(match.group(1))
+        if pid is None and not out:
+            pid = self._running_pid(bundle)
+            if pid is None:
+                raise DeviceError(
+                    f"could not launch {bundle} on {self.device_id}",
+                    detail={"attempts": 2, "last_error": str(last_error) if last_error else "",
+                            "hint": "the simulator may still be booting; screenshot "
+                                    "before retrying"})
         return {"launched": bundle, "pid": pid, "output": out}
+
+    def _running_pid(self, bundle: str) -> Optional[int]:
+        """Is the app actually up? launchctl is the authority, not our patience."""
+        try:
+            listing = run_text(["xcrun", "simctl", "spawn", self.device_id or "",
+                                "launchctl", "list"], timeout=60)
+        except Exception:  # noqa: BLE001
+            return None
+        for line in listing.splitlines():
+            if bundle in line and "UIKitApplication" in line:
+                head = line.split()
+                if head and head[0].isdigit():
+                    return int(head[0])
+        return None
 
     def terminate_app(self, params: Dict[str, Any]) -> Dict[str, Any]:
         bundle = params.get("bundle_id") or params.get("bundle")

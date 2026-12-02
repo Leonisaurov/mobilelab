@@ -763,15 +763,10 @@ class Daemon:
                 try:
                     for frame in backend.stream_frames():
                         now = time.time()
-                        wait = last_pull + interval - now
-                        if wait > 0:
-                            # Sleep *before* pulling the next frame: the upstream
-                            # socket then back-pressures serve-sim, which stops
-                            # encoding frames nobody asked for. Reading at full
-                            # speed and dropping frames kept the simulator busy
-                            # enough to make HID input ~10x slower.
-                            time.sleep(min(wait, interval))
-                            now = time.time()
+                        # Do NOT throttle by sleeping here: serve-sim serves the
+                        # framebuffer and the HID channel from one loop, so a
+                        # stalled reader blocks input (a swipe went from 9.8s to
+                        # 18s). Drain at full speed and drop what we cannot use.
                         last_pull = now
                         payload = frame.payload
                         digest = hashlib.blake2b(payload, digest_size=16).hexdigest()

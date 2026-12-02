@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -360,6 +362,153 @@ def cmd_start(args) -> int:
     return EXIT_OK if session["status"] == "ready" else EXIT_STATE
 
 
+WORKFLOWS = {"ios": "ios-session.yml", "android": "android-session.yml"}
+
+
+def _gh(argv: List[str], timeout: float = 120.0) -> "subprocess.CompletedProcess":
+    if not shutil_which("gh"):
+        raise MobileLabError(
+            "the GitHub CLI (`gh`) is not installed; install it or run the "
+            "workflow yourself with `gh workflow run ios-session.yml`",
+            code="usage", status=2)
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+
+
+def shutil_which(name: str) -> Optional[str]:
+    for base in (os.environ.get("PATH") or "").split(os.pathsep):
+        candidate = os.path.join(base, name)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def repo_slug(explicit: Optional[str]) -> str:
+    """Which repository owns the runners: flag, env, or the git remote."""
+    if explicit:
+        return explicit
+    env = os.environ.get("MOBILELAB_REPO")
+    if env:
+        return env
+    proc = subprocess.run(["git", "remote", "get-url", "origin"],
+                          capture_output=True, text=True)
+    match = re.search(r"github\.com[:/]([^/\s]+/[^/\s.]+)", proc.stdout or "")
+    if match:
+        return match.group(1)
+    raise MobileLabError(
+        "cannot tell which repository to run the workflow in; pass --repo owner/name "
+        "or set MOBILELAB_REPO", code="usage", status=2)
+
+
+def cmd_up(args) -> int:
+    """Launch the runner job, wait for the daemon, and report the session.
+
+    `start` talks to a daemon that already exists; this is the step before it —
+    the one a human otherwise does by hand with `gh workflow run`.
+    """
+    platform = args.platform
+    workflow = args.workflow or WORKFLOWS[platform]
+    repo = repo_slug(args.repo)
+
+    inputs = ["-f", "mode=interactive", "-f", "e2e=false", "-f", "tunnel=ssh"]
+    if args.ttl:
+        inputs += ["-f", f"ttl={args.ttl}"]
+    if args.input:
+        for pair in args.input:
+            inputs += ["-f", pair]
+    command = ["gh", "workflow", "run", workflow, "-R", repo] + inputs
+
+    if args.dry_run:
+        print(" ".join(command))
+        return EXIT_OK
+
+    url, _token, _session = resolve_connection(args)
+    out = Out(args.json)
+    proc = _gh(command)
+    if proc.returncode != 0:
+        raise MobileLabError(f"gh workflow run failed: {proc.stderr.strip() or proc.stdout.strip()}",
+                             code="state", status=500)
+
+    # Find the run we just queued (the newest one for this workflow).
+    run_id = None
+    deadline = time.time() + 180
+    while run_id is None and time.time() < deadline:
+        listing = _gh(["gh", "run", "list", "-R", repo, "--workflow", workflow,
+                       "--limit", "1", "--json", "databaseId,status"])
+        if listing.returncode == 0 and listing.stdout.strip():
+            try:
+                runs = json.loads(listing.stdout)
+            except ValueError:
+                runs = []
+            if runs:
+                run_id = runs[0]["databaseId"]
+        if run_id is None:
+            time.sleep(5)
+
+    started = time.time()
+    while time.time() - started < args.wait:
+        try:
+            with urllib.request.urlopen(f"{url}/v1/health", timeout=8) as resp:
+                if resp.status == 200:
+                    break
+        except Exception:  # noqa: BLE001 - the daemon is not up yet
+            pass
+        time.sleep(10)
+    else:
+        raise MobileLabError(
+            f"the daemon did not answer at {url} within {int(args.wait)}s "
+            f"(run {run_id}); check `gh run view {run_id} --log`",
+            code="timeout", status=504)
+
+    # The workflow creates the device session itself; wait for it to be ready.
+    http = client(args)
+    session = None
+    while time.time() - started < args.wait:
+        payload = http.json("GET", "/v1/sessions", timeout=30)
+        ready = [s for s in payload.get("sessions", [])
+                 if s.get("status") in ("ready", "booting", "creating")]
+        if ready:
+            session = ready[0]
+            if session["status"] == "ready":
+                break
+        time.sleep(8)
+
+    profile = load_profile()
+    if session:
+        remember_session(profile, url, session, None)
+        save_profile(profile)
+    out.emit({"run": run_id, "url": url, "session": session})
+    return EXIT_OK if session and session["status"] == "ready" else EXIT_STATE
+
+
+def cmd_down(args) -> int:
+    """Stop every session and cancel the runner job, so nothing bills minutes."""
+    http = client(args)
+    stopped = []
+    payload = http.json("GET", "/v1/sessions", timeout=30)
+    for session in payload.get("sessions", []):
+        try:
+            http.json("DELETE", f"/v1/sessions/{session['id']}", timeout=60)
+            stopped.append(session["id"])
+        except MobileLabError:
+            pass
+    cancelled = None
+    if args.repo or os.environ.get("MOBILELAB_REPO") or shutil_which("git"):
+        try:
+            repo = repo_slug(args.repo)
+            workflow = args.workflow or WORKFLOWS[args.platform]
+            listing = _gh(["gh", "run", "list", "-R", repo, "--workflow", workflow,
+                           "--limit", "5", "--json", "databaseId,status"])
+            for run in json.loads(listing.stdout or "[]"):
+                if run["status"] in ("queued", "in_progress", "pending"):
+                    _gh(["gh", "run", "cancel", str(run["databaseId"]), "-R", repo])
+                    cancelled = run["databaseId"]
+                    break
+        except (MobileLabError, ValueError):
+            pass
+    Out(args.json).emit({"stopped": stopped, "cancelled_run": cancelled})
+    return EXIT_OK
+
+
 def cmd_sessions(args) -> int:
     payload = client(args).json("GET", "/v1/sessions")
     url, _admin, _s = resolve_connection(args)
@@ -629,6 +778,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--recording", action="store_true")
     p.add_argument("--wait", type=float, default=300, help="seconds to wait for ready (0 = return immediately)")
     p.set_defaults(func=cmd_start)
+
+    p = add("up", help="launch the runner job for a platform and wait for the device")
+    p.add_argument("platform", choices=["ios", "android"])
+    p.add_argument("--repo", help="owner/name (default: the git remote or MOBILELAB_REPO)")
+    p.add_argument("--workflow", help="workflow file to run (default: <platform>-session.yml)")
+    p.add_argument("--ttl", default="25m", help="session lifetime handed to the workflow")
+    p.add_argument("--wait", type=float, default=1200,
+                   help="seconds to wait for the device (default 1200)")
+    p.add_argument("--input", action="append", metavar="KEY=VALUE",
+                   help="extra workflow input, repeatable")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the gh command instead of running it")
+    p.set_defaults(func=cmd_up)
+
+    p = add("down", help="stop every session and cancel the runner job")
+    p.add_argument("platform", nargs="?", default="ios", choices=["ios", "android"])
+    p.add_argument("--repo", help="owner/name (default: the git remote or MOBILELAB_REPO)")
+    p.add_argument("--workflow", help="workflow file whose runs to cancel")
+    p.set_defaults(func=cmd_down)
 
     p = add("sessions", help="list sessions")
     p.set_defaults(func=cmd_sessions)

@@ -64,6 +64,10 @@ on:
         description: Bundle id to launch after install
         type: string
         default: ""
+      demo_app:
+        description: Build the bundled demo app with swiftc and install it (proves install/launch)
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       mode:
@@ -99,6 +103,9 @@ on:
       app_bundle_id:
         type: string
         default: ""
+      demo_app:
+        type: boolean
+        default: false
     secrets:
       mobilelab_tunnel_token:
         required: false
@@ -165,6 +172,17 @@ jobs:
           echo "app_path=$APP" >> "$GITHUB_OUTPUT"
           echo "found app: ${APP:-<none>}"
 
+      - name: Build the demo app
+        id: demo
+        if: inputs.demo_app && inputs.app_artifact == ''
+        run: |
+          set -euo pipefail
+          bash scripts/build-ios-app.sh
+          APP=$(find build/ios -maxdepth 1 -name '*.app' -type d | head -1)
+          echo "app_path=$APP" >> "$GITHUB_OUTPUT"
+          echo "bundle_id=com.mobilelab.demo" >> "$GITHUB_OUTPUT"
+          echo "built ${APP}"
+
       - name: Materialize relay credentials
         if: inputs.tunnel == 'ssh'
         env:
@@ -198,8 +216,8 @@ jobs:
           RUN_E2E: ${{ inputs.e2e && '1' || '0' }}
           PUBLISH_CONNECTION: ${{ inputs.publish_connection && '1' || '0' }}
           RUN_RECORDING: ${{ inputs.record && '1' || '0' }}
-          APP_PATH: ${{ steps.app.outputs.app_path }}
-          APP_BUNDLE_ID: ${{ inputs.app_bundle_id }}
+          APP_PATH: ${{ steps.app.outputs.app_path || steps.demo.outputs.app_path }}
+          APP_BUNDLE_ID: ${{ inputs.app_bundle_id || steps.demo.outputs.bundle_id }}
           MOBILELAB_TOKEN: ${{ secrets.mobilelab_tunnel_token || '' }}
         run: |
           set -uo pipefail

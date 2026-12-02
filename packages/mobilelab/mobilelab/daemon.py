@@ -755,6 +755,7 @@ class Daemon:
         interval = 1.0 / max(0.5, min(fps, 30.0))
         refresh_after = 3.0     # resend an unchanged frame this often so proxies stay alive
         last_sent = 0.0
+        last_pull = 0.0
         last_digest = ""
         attempts = 0
         try:
@@ -762,8 +763,16 @@ class Daemon:
                 try:
                     for frame in backend.stream_frames():
                         now = time.time()
-                        if now - last_sent < interval:
-                            continue
+                        wait = last_pull + interval - now
+                        if wait > 0:
+                            # Sleep *before* pulling the next frame: the upstream
+                            # socket then back-pressures serve-sim, which stops
+                            # encoding frames nobody asked for. Reading at full
+                            # speed and dropping frames kept the simulator busy
+                            # enough to make HID input ~10x slower.
+                            time.sleep(min(wait, interval))
+                            now = time.time()
+                        last_pull = now
                         payload = frame.payload
                         digest = hashlib.blake2b(payload, digest_size=16).hexdigest()
                         if digest == last_digest and (now - last_sent) < refresh_after:

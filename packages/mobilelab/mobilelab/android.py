@@ -174,9 +174,21 @@ class AndroidBackend(Backend):
         if self.cfg.arch:
             images = [i for i in images if i["arch"] == self.cfg.arch] or images
         if not images:
+            # The backend owns its dependency: install the image it needs instead of
+            # asking the caller to have guessed it in a workflow step.
+            tag = "google_apis"
+            arch = self.cfg.arch or "x86_64"
+            package = f"system-images;android-{api};{tag};{arch}"
+            self.log(f"system image for API {api} missing; installing {package}")
+            self._sdkmanager("--install", package, timeout=3600)
+            images = [i for i in self.system_images() if i["api_level"] == api]
+            if self.cfg.arch:
+                images = [i for i in images if i["arch"] == self.cfg.arch] or images
+        if not images:
             raise EnvironmentBlocked(
-                f"no system image installed for API {api}; install one with "
-                f"`sdkmanager 'system-images;android-{api};google_apis;x86_64'`")
+                f"no system image installed for API {api} even after installing it; "
+                f"found: {[i['id'] for i in self.system_images()][:8]} "
+                f"(sdk root: {self.sdk})")
         # prefer google_apis over aosp for app compatibility, then x86_64
         images.sort(key=lambda i: (i["tag"] != "google_apis", i["arch"] != "x86_64"))
         return images[0]

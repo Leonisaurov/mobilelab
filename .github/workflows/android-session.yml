@@ -139,6 +139,9 @@ jobs:
             "platform-tools" "emulator" \
             "system-images;android-${{ inputs.api_level }};google_apis;x86_64"
           "$SDK/emulator/emulator" -version | head -2
+          echo "--- sdk/system-images ---"
+          find "$SDK/system-images" -maxdepth 3 -type d 2>/dev/null | head -20 || echo "(no system-images dir)"
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --list_installed 2>/dev/null | grep -i system-images || true
 
       - name: Build demo APK
         id: apk

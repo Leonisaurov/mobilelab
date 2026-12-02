@@ -210,8 +210,11 @@ def cmd_daemon(args) -> int:
     mask(daemon.token)
     daemon.log(f"token: {'*' * 12} (masked)")
     tunnel = None
-    public_url = None
-    if args.tunnel:
+    public_url = args.public_origin
+    if public_url:
+        daemon.public_origin = public_url
+        daemon.log(f"using caller-supplied public origin: {public_url}")
+    elif args.tunnel:
         base = f"http://{args.bind}:{args.port}"
         tunnel = Tunnel(args.port, daemon.log)
         try:
@@ -533,6 +536,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tunnel", action="store_true")
     p.add_argument("--tunnel-optional", action="store_true",
                    help="continue on loopback if the tunnel cannot start")
+    p.add_argument("--public-origin", default=None,
+                   help="reuse an existing public origin (named tunnel, Tailscale, "
+                        "reverse proxy) instead of starting cloudflared")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--max-upload", type=int, default=512 * 1024 * 1024)
     p.add_argument("--session-spec", help="JSON SessionConfig to create at startup")

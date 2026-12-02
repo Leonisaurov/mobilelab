@@ -192,19 +192,46 @@ class Out:
 
 
 def pick_session(args) -> str:
+    """The session to act on, dropping a remembered one that no longer exists.
+
+    The profile keeps the last session you used; after it dies (TTL, `down`,
+    another machine) every command would fail with "not found" until you passed
+    --session by hand. A remembered id that the server does not know is stale by
+    definition, so forget it and fall back to the live one.
+    """
     _url, _token, session = resolve_connection(args)
-    if session:
+    if session and not getattr(args, "session", None):
+        try:
+            client(args, session_id=session).json("GET", f"/v1/sessions/{session}")
+            return session
+        except MobileLabError as exc:
+            # HttpClient raises a generic MobileLabError with status 404, not the
+            # NotFound subclass, so match on the status.
+            if exc.status != 404:
+                raise
+            profile = load_profile()
+            if profile.get("session") == session:
+                profile.pop("session", None)
+                save_profile(profile)
+    elif session:
         return session
+
     payload = client(args).json("GET", "/v1/sessions")
     sessions = payload.get("sessions") or []
-    ready = [s for s in sessions if s.get("status") == "ready"]
-    if len(ready) == 1:
-        return ready[0]["id"]
-    if not sessions:
-        raise NotFound("no sessions; start one with `mobilelab start ios`")
+    live = [s for s in sessions if s.get("status") in ("ready", "booting", "creating")]
+    # One live session (ready or still booting) is unambiguous; a booting one is
+    # still the right target — the op will say it is not ready yet.
+    if len(live) == 1:
+        profile = load_profile()
+        profile["session"] = live[0]["id"]
+        save_profile(profile)
+        return live[0]["id"]
+    if not live:
+        raise NotFound(
+            "no live sessions; start one with `mobilelab up ios` or `mobilelab up android`")
     raise MobileLabError(
         "several sessions are open; pass --session <id> (or set MOBILELAB_SESSION). "
-        "Open sessions: " + ", ".join(f"{s['id']}({s['platform']},{s['status']})" for s in sessions),
+        "Open sessions: " + ", ".join(f"{s['id']}({s['platform']},{s['status']})" for s in live),
         code="usage", status=2)
 
 
@@ -472,7 +499,6 @@ def cmd_up(args) -> int:
     """
     platform = args.platform
     workflow = args.workflow or WORKFLOWS[platform]
-    repo = repo_slug(args.repo)
 
     inputs = ["-f", "mode=interactive", "-f", "e2e=false", "-f", "tunnel=ssh"]
     if args.ttl:
@@ -480,11 +506,15 @@ def cmd_up(args) -> int:
     if args.input:
         for pair in args.input:
             inputs += ["-f", pair]
-    command = ["gh", "workflow", "run", workflow, "-R", repo] + inputs
 
     if args.dry_run:
-        print(" ".join(command))
+        # --dry-run must work outside a checkout, so do not resolve the repository.
+        hint = args.repo or os.environ.get("MOBILELAB_REPO") or "<owner/name>"
+        print(" ".join(["gh", "workflow", "run", workflow, "-R", hint] + inputs))
         return EXIT_OK
+
+    repo = repo_slug(args.repo)
+    command = ["gh", "workflow", "run", workflow, "-R", repo] + inputs
 
     url, token, _session = resolve_connection(args)
     out = Out(args.json)

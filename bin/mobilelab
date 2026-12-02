@@ -1,6 +1,21 @@
 #!/usr/bin/env bash
 # mobilelab — launcher for the zero-install Python package.
+#
+# Runs straight from the checkout, so there is nothing to install and no virtual
+# environment to activate. Symlink it into your PATH (~/.local/bin/mobilelab) and
+# it keeps working: the loop below follows symlinks to find the real checkout,
+# without relying on GNU `readlink -f`, which macOS does not have.
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do
+  TARGET="$(readlink "$SELF")"
+  case "$TARGET" in
+    /*) SELF="$TARGET" ;;
+    *)  SELF="$(cd "$(dirname "$SELF")" && pwd)/$TARGET" ;;
+  esac
+done
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+
 export PYTHONPATH="${ROOT}/packages/mobilelab${PYTHONPATH:+:${PYTHONPATH}}"
 exec python3 -m mobilelab.cli "$@"

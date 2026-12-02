@@ -6,11 +6,21 @@ on:
 jobs:
   ios:
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Probe iOS runner capabilities
-        run: bash scripts/probe-ios.sh
+      - run: bash scripts/probe-ios.sh inventory
+      - run: bash scripts/probe-ios.sh boot
+      - run: bash scripts/probe-ios.sh screenshot
+      - run: bash scripts/probe-ios.sh servesim
+      - run: bash scripts/probe-ios.sh ax
+      - run: bash scripts/probe-ios.sh input
+      - run: bash scripts/probe-ios.sh record
+      - name: Dump serve-sim log
+        if: always()
+        run: tail -100 probe-out/serve-sim.log 2>/dev/null || true
+      - run: bash scripts/probe-ios.sh teardown
+        if: always()
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -23,8 +33,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Probe Android runner capabilities
-        run: bash scripts/probe-android.sh
+      - run: bash scripts/probe-android.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:

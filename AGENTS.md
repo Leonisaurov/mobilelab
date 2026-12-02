@@ -47,6 +47,12 @@ it. Three processes matter:
 | `javac` with `-bootclasspath` | Rejected for `-source 11+`. Use `-source 1.8 -target 1.8 -bootclasspath android.jar`; d8 desugars for API 24+. |
 | Global CLI flags | `argparse` needs `--json/--token/--server` on both sides of the subcommand (agents write `mobilelab tap 10 20 --json`). The subparsers use `parents=[common]` with `default=SUPPRESS` so top-level values are not clobbered. |
 | MCP screenshots | Return them as `{"type": "image", "data": <base64>, "mimeType": "image/png"}` content, not a file path — models cannot open paths on the runner. |
+| Streaming starves HID input | serve-sim serves the framebuffer and the HID channel from one loop. Pacing the stream reads (sleeping before pulling a frame) to save encode work blocks touch: a 240 ms swipe went 9.8 s → 18.2 s. Drain the upstream and drop frames instead. `/stream.avcc` (H.264) cuts bandwidth 2.8× but not the ~3.7 fps ceiling, which is the capture side. |
+| One failed status poll ended a session | The interactive hold loop treated a single `mobilelab status` hiccup as a dead device and ran cleanup, deleting the session. It needs three consecutive misses, and `run-session.sh` now polls for `ready` itself (900 s) instead of trusting `start --wait`, which declared failure at 420 s while a device was still installing. |
+| A cancelled run keeps the relay port | `gh run cancel` can kill the runner before the SSH reverse forward is cleaned up, so `127.0.0.1:18080` stays bound and the next run publishes to a port nginx is not pointing at. Kill the stale `sshd` on the relay and `ss` the port before relaunching. |
+| macOS runs cancelled before starting | It is arm64 capacity, not quota (public repos spend no minutes; billing shows net $0). The job annotation says "not acquired by Runner of type hosted". `-f runner=macos-15-intel` works — serve-sim's binaries are universal — with iOS 26.2 present and a slower boot (~237 s). |
+| `INSTALL_FAILED_UPDATE_INCOMPATIBLE` | The AVD is cached between runs, so it keeps apps from yesterday while the demo keystore is regenerated: same package, different signature. `install_app` uninstalls the stale copy and retries; the keystore is cached too. |
+| Model picked by name sort | `sorted(..., key=name)[-1]` chose "iPhone Xʀ" over "iPhone 17" and `simctl create` answered "403 Incompatible device". Rank by model number, respect the runtime's `supportedDeviceTypes`, and remember simctl emits those as objects, not strings. |
 
 ## How to run things
 

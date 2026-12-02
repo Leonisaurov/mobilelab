@@ -645,15 +645,22 @@ class AndroidBackend(Backend):
         remote = "/sdcard/mobilelab-rec.mp4"
         limit = int(min(float(params.get("max_seconds", 180)), 180))
         self._shell("rm", "-f", remote, check=False)
-        # screenrecord dies with the adb shell session; detach it on the device.
-        run([self.adb, *(("-s", self.serial) if self.serial else ()),
-             "shell", "screenrecord", "--time-limit", str(limit),
-             "--bit-rate", str(int(float(params.get("bitrate_mbps", 8)) * 1_000_000)),
-             remote], timeout=15, check=False)
+        # `adb shell screenrecord` runs in the foreground on the device for the
+        # whole take, so it must be a background process here: waiting on it
+        # blocks until the time limit and looks like a hang.
+        cmd = [self.adb]
+        if self.serial:
+            cmd += ["-s", self.serial]
+        cmd += ["shell", "screenrecord", "--time-limit", str(limit),
+                "--bit-rate", str(int(float(params.get("bitrate_mbps", 8)) * 1_000_000)),
+                remote]
+        self._rec_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL,
+                                          start_new_session=True)
         self._recording = {"active": True, "remote": remote, "started_at": time.time()}
-        time.sleep(1.0)
-        check = self._shell("pgrep", "-f", "screenrecord", check=False).strip()
-        if not check:
+        time.sleep(1.5)
+        running = self._shell("pgrep", "-f", "screenrecord", check=False).strip()
+        if not running:
             self._recording = {}
             raise DeviceError("screenrecord did not start")
         return {"recording": True, "remote": remote, "max_seconds": limit}
@@ -662,8 +669,19 @@ class AndroidBackend(Backend):
         if not self._recording.get("active"):
             raise MobileLabError("no recording is running", code="conflict", status=409)
         remote = self._recording["remote"]
+        # SIGINT makes screenrecord finalise the MP4 (SIGKILL would leave it broken).
         self._shell("pkill", "-INT", "screenrecord", check=False)
-        time.sleep(2.5)
+        proc = getattr(self, "_rec_proc", None)
+        if proc is not None:
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            self._rec_proc = None
+        time.sleep(1.5)
         name = params.get("name") or f"recording-{int(time.time())}.mp4"
         local = self.artifact_path(name)
         self._adb("pull", remote, local, timeout=180, check=False)

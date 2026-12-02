@@ -182,6 +182,10 @@ jobs:
           chmod 600 "$RUNNER_TEMP/relay/id_ed25519"
           echo "MOBILELAB_RELAY_KEY=$RUNNER_TEMP/relay/id_ed25519" >> "$GITHUB_ENV"
           echo "MOBILELAB_RELAY_TARGET=${RELAY_TARGET:-mlrelay@163.192.151.24}" >> "$GITHUB_ENV"
+          # Fixed loopback port + the relay's own TLS vhost: no cloudflared, no
+          # rate limit, stable URL (nginx on the relay terminates TLS).
+          echo "MOBILELAB_RELAY_PORT=${RELAY_PORT:-18080}" >> "$GITHUB_ENV"
+          echo "MOBILELAB_RELAY_PUBLIC_ORIGIN=${RELAY_ORIGIN:-https://mobilelab.dolci-vita.link}" >> "$GITHUB_ENV"
 
       - name: Run MobileLab session
         id: session

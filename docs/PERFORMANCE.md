@@ -70,6 +70,33 @@ Method notes worth keeping:
   for `\xff\xd8\xff` invents thousands of frames that never existed (it counted
   5153 "frames" in 20 s once).
 
+## H.264 (`/stream.avcc`), measured
+
+serve-sim also serves H.264 in length-prefixed chunks (avcC description, keyframe,
+delta, plus a seed JPEG for the first paint). The daemon forwards those bytes
+untouched and the browser decodes them with WebCodecs onto a `<canvas>`, falling
+back to MJPEG on any error. Measured on a live session (iPhone 17, iOS 26.5),
+same window, screen driven with a swipe every ~300 ms:
+
+| | H.264 | MJPEG |
+| --- | --- | --- |
+| Bandwidth, screen in motion | **222 KB/s** | 615 KB/s |
+| Frames delivered | **3.7 fps** | ~3.7 fps |
+| Time to first byte | 0.6 s | ~0.5 s |
+| Bandwidth, screen idle | ~39 KB/s | ~45 KB/s |
+
+So: H.264 costs **2.8× less bandwidth** while the screen moves, and the browser
+decodes it without artefacts (`avc1.640033`, canvas at 1206×2622).
+
+**It does not make the stream smoother.** Both formats deliver ~3.7 fps, because
+the limit is the simulator's capture pipeline, not the encoder or the relay. The
+MJPEG figure of ~3.5 fps measured earlier and the H.264 figure here agree, which
+is what makes this conclusion trustworthy: the format changed, the rate did not.
+
+If higher frame rates are ever needed, the lever has to be the capture side
+(lower resolution, or a different capture path inside serve-sim) — not the wire
+format. That is untested and therefore not claimed.
+
 ## Rejected ideas
 
 | Idea | Why not |

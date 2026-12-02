@@ -120,6 +120,11 @@ class Backend:
     def stream_frames(self) -> Iterator[Frame]:  # pragma: no cover - interface
         raise NotImplementedError
 
+    def stream_avcc(self) -> Iterator[bytes]:  # pragma: no cover - interface
+        """Optional H.264 passthrough; platforms without it say so explicitly."""
+        raise UnsupportedOperation("get_stream", self.platform,
+                                   "this platform has no AVCC (H.264) stream endpoint")
+
     # ── helpers shared by backends ──────────────────────────────────────────
     def artifact_path(self, name: str) -> str:
         os.makedirs(self.artifact_dir, exist_ok=True)

@@ -22,6 +22,9 @@ const state = {
   typeTimer: null,
   pointers: new Map(),
   pinch: null,
+  abort: null,        // AbortController for the current stream
+  decoder: null,      // VideoDecoder when h264 is in use
+  avcc: null,         // null = not tried yet, false = this session has no h264
 };
 
 // ── plumbing ───────────────────────────────────────────────────────────────
@@ -60,6 +63,8 @@ async function op(name, args = {}) {
 }
 
 // ── sizing: the image box always equals the rendered picture ───────────────
+const surface = () => ($("#canvas").hidden ? $("#screen") : $("#canvas"));
+
 function fitScale() {
   const viewport = $("#viewport");
   if (!state.natural.w) return 1;
@@ -70,11 +75,11 @@ function fitScale() {
 }
 
 function applyZoom() {
-  const img = $("#screen");
-  if (!state.natural.w || img.hidden) return;
+  const el = surface();
+  if (!state.natural.w || el.hidden) return;
   const scale = state.zoom === "fit" ? fitScale() : Number(state.zoom);
-  img.style.width = `${Math.round(state.natural.w * scale)}px`;
-  img.style.height = `${Math.round(state.natural.h * scale)}px`;
+  el.style.width = `${Math.round(state.natural.w * scale)}px`;
+  el.style.height = `${Math.round(state.natural.h * scale)}px`;
   $("#zoom-label").textContent = state.zoom === "fit"
     ? `fit · ${Math.round(scale * 100)}%`
     : `${Math.round(scale * 100)}%`;
@@ -128,9 +133,139 @@ function renderFacts(session) {
 }
 
 function startStream() {
-  $("#screen").src = `/v1/sessions/${state.session.id}/stream.mjpeg?fps=${state.fps}&t=${Date.now()}`;
+  stopStream();
+  state.abort = new AbortController();
+  const session = state.session;
+  // H.264 first: on iOS serve-sim encodes it at a fraction of the MJPEG cost.
+  // Anything unexpected (no route, no WebCodecs, decoder error) drops to MJPEG
+  // rather than leaving a blank screen.
+  const wantAvcc = session.platform === "ios" && "VideoDecoder" in window && state.avcc !== false;
+  if (wantAvcc) {
+    startAvcc(session).catch((err) => {
+      console.info("h264 stream unavailable:", err.message);
+      state.avcc = false;
+      if (state.session && state.session.id === session.id) startMjpeg(session);
+    });
+  } else {
+    startMjpeg(session);
+  }
+}
+
+function startMjpeg(session) {
+  const img = $("#screen");
+  $("#canvas").hidden = true;
+  img.hidden = false;
+  img.src = `/v1/sessions/${session.id}/stream.mjpeg?fps=${state.fps}&t=${Date.now()}`;
   $("#fps-badge").hidden = false;
-  $("#fps-badge").textContent = `${state.fps} fps relay`;
+  $("#fps-badge").textContent = `${state.fps} fps ceiling · mjpeg`;
+}
+
+function stopStream() {
+  if (state.abort) {
+    try { state.abort.abort(); } catch { /* already closed */ }
+    state.abort = null;
+  }
+  if (state.decoder) {
+    try { state.decoder.close(); } catch { /* already closed */ }
+    state.decoder = null;
+  }
+}
+
+// serve-sim's AVCC envelope: 4-byte big-endian length (tag + payload), then tag.
+const AVCC = { DESCRIPTION: 0x01, KEYFRAME: 0x02, DELTA: 0x03, SEED: 0x04 };
+
+function concatBytes(a, b) {
+  if (!a.length) return b.slice();
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
+async function startAvcc(session) {
+  const res = await fetch(`/v1/sessions/${session.id}/stream.avcc`, { signal: state.abort.signal });
+  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+
+  const canvas = $("#canvas");
+  const ctx = canvas.getContext("2d", { alpha: false });
+  let configured = false;
+  let timestamp = 0;
+
+  const paintSeed = async (jpeg) => {
+    const bitmap = await createImageBitmap(new Blob([jpeg], { type: "image/jpeg" }));
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    ctx.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    state.natural = { w: canvas.width, h: canvas.height };
+    canvas.hidden = false;
+    $("#screen").hidden = true;
+    applyZoom();
+  };
+
+  const onFrame = (frame) => {
+    if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+      canvas.width = frame.displayWidth;
+      canvas.height = frame.displayHeight;
+      state.natural = { w: frame.displayWidth, h: frame.displayHeight };
+      applyZoom();
+    }
+    ctx.drawImage(frame, 0, 0);
+    frame.close();
+    if (canvas.hidden) {
+      canvas.hidden = false;
+      $("#screen").hidden = true;
+      applyZoom();
+    }
+  };
+
+  const configure = (avcc) => {
+    // avcC: [0]=version [1]=profile [2]=compat [3]=level ...
+    const codec = "avc1." + [...avcc.slice(1, 4)]
+      .map((b) => b.toString(16).padStart(2, "0")).join("");
+    state.decoder = new VideoDecoder({
+      output: onFrame,
+      error: (err) => {
+        toast(`h264 decoder: ${err.message}`, "err");
+        state.avcc = false;
+        if (state.session) startStream();
+      },
+    });
+    state.decoder.configure({ codec, description: avcc, optimizeForLatency: true });
+    configured = true;
+    $("#fps-badge").textContent = `${codec} · h264`;
+  };
+
+  const reader = res.body.getReader();
+  let buf = new Uint8Array(0);
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf = concatBytes(buf, value);
+    while (buf.length >= 4) {
+      const length = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0);
+      if (length <= 0 || buf.length < 4 + length) break;
+      const tag = buf[4];
+      const payload = buf.slice(5, 4 + length);
+      buf = buf.slice(4 + length);
+
+      if (tag === AVCC.DESCRIPTION) configure(payload);
+      else if (tag === AVCC.SEED) paintSeed(payload).catch(() => {});
+      else if ((tag === AVCC.KEYFRAME || tag === AVCC.DELTA) && configured) {
+        timestamp += 1000;
+        state.decoder.decode(new EncodedVideoChunk({
+          type: tag === AVCC.KEYFRAME ? "key" : "delta",
+          timestamp,
+          data: payload,
+        }));
+        // keep the decoder queue short: a long queue means latency, not smoothness
+        while (state.decoder.decodeQueueSize > 6) {
+          await new Promise((r) => setTimeout(r, 4));
+        }
+      }
+    }
+  }
+  throw new Error("h264 stream closed");
 }
 
 function startCountdown() {
@@ -158,6 +293,7 @@ function attach(session) {
 
   if (session.status !== "ready") {
     $("#screen").hidden = true;
+    $("#canvas").hidden = true;
     $("#stage-empty").hidden = false;
     $("#fps-badge").hidden = true;
     $("#session-meta").textContent = `${session.status} · ${session.platform}` +
@@ -178,9 +314,12 @@ function attach(session) {
 
 function detach() {
   state.session = null;
+  stopStream();
+  state.avcc = null;   // a new session gets its own h264 attempt
   const img = $("#screen");
   img.hidden = true;
   img.removeAttribute("src");
+  $("#canvas").hidden = true;
   state.natural = { w: 0, h: 0 };
   $("#stage-empty").hidden = false;
   $("#session-meta").textContent = "no session";
@@ -220,7 +359,7 @@ async function refreshSessions() {
 // Explicit pixel sizing means the element rect == the picture, so this mapping
 // is exact at any zoom level.
 function toDevice(evt) {
-  const rect = $("#screen").getBoundingClientRect();
+  const rect = surface().getBoundingClientRect();
   const nx = (evt.clientX - rect.left) / rect.width;
   const ny = (evt.clientY - rect.top) / rect.height;
   return {
@@ -247,7 +386,7 @@ $("#screen").addEventListener("load", (evt) => {
 });
 
 $("#viewport").addEventListener("pointerdown", (evt) => {
-  if (!ready() || $("#screen").hidden) return;
+  if (!ready() || surface().hidden) return;
   state.pointers.set(evt.pointerId, { x: evt.clientX, y: evt.clientY });
   $("#viewport").setPointerCapture(evt.pointerId);
   if (state.pointers.size === 2) {

@@ -254,6 +254,13 @@ class DaemonTests(unittest.TestCase):
         self.assertGreaterEqual(len(body["session_token"]), 20)
         self.call("DELETE", f"/v1/sessions/{body['session']['id']}")
 
+    def test_avcc_stream_is_refused_explicitly_when_the_backend_has_none(self):
+        """No fake success: a platform without H.264 says 501 with a reason."""
+        sid = self.start_session()
+        status, body = self.call("GET", f"/v1/sessions/{sid}/stream.avcc")
+        self.assertEqual(status, 501, body)
+        self.assertIn("avcc", json.dumps(body).lower())
+
     def test_unknown_route_404(self):
         status, body = self.call("GET", "/v1/nope")
         self.assertEqual(status, 404)

@@ -305,6 +305,19 @@ class IOSBackend(Backend):
             except Exception as exc:  # noqa: BLE001 - a probe must never break boot
                 self.log(f"route probe {name} failed: {exc}")
                 routes[name] = False
+        # /stream.avcc is an endless binary stream: read a few bytes and let go,
+        # because a normal request would block until the session ends.
+        import urllib.request
+        try:
+            resp = urllib.request.urlopen(
+                urllib.request.Request(f"{self.http.base_url}{self.base}/stream.avcc"),
+                timeout=6)
+            head = resp.read(32)
+            resp.close()
+            routes["avcc"] = len(head) > 0
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"route probe avcc failed: {exc}")
+            routes["avcc"] = False
         return routes
 
     def _stop_serve_sim(self) -> None:
@@ -897,6 +910,44 @@ class IOSBackend(Backend):
         return {"found": node, "after_seconds": round(time.time() - started, 2)}
 
     # ── streaming ───────────────────────────────────────────────────────────
+    def stream_avcc(self) -> Iterator[bytes]:
+        """Raw H.264 chunks from serve-sim, forwarded untouched.
+
+        Framing is serve-sim's: 4-byte big-endian length (tag + payload), then a
+        tag byte — 0x01 avcC description, 0x02 keyframe, 0x03 delta, 0x04 a seed
+        JPEG for the first paint. The browser's VideoDecoder owns the meaning, so
+        this layer only moves bytes.
+
+        The route check is eager on purpose: this must raise *before* the daemon
+        writes a 200, otherwise an unsupported build answers with an empty body.
+        """
+        assert self.http is not None, "session not started"
+        if not self._routes.get("avcc"):
+            raise UnsupportedOperation(
+                "get_stream", "ios",
+                "this serve-sim build has no /stream.avcc; use the MJPEG relay")
+        return self._avcc_chunks()
+
+    def _avcc_chunks(self) -> Iterator[bytes]:
+        assert self.http is not None
+        import urllib.request
+        resp = urllib.request.urlopen(
+            urllib.request.Request(f"{self.http.base_url}{self.base}/stream.avcc",
+                                   headers={"Accept": "application/octet-stream"}),
+            timeout=30)
+        self.log("avcc client attached")
+        try:
+            while True:
+                data = resp.read(65536)
+                if not data:
+                    break
+                yield data
+        finally:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
+
     def stream_frames(self) -> Iterator[Frame]:
         assert self.http is not None, "session not started"
         url = f"{self.http.base_url}{self.base}/stream.mjpeg"

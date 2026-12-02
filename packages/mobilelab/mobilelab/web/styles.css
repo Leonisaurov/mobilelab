@@ -155,6 +155,15 @@ input:focus, select:focus { outline: none; border-color: var(--accent); }
 }
 #screen[hidden] { display: none; }
 
+#canvas {
+  display: block;
+  border-radius: 22px;
+  box-shadow: var(--shadow), 0 0 0 1px rgba(255, 255, 255, .06);
+  cursor: crosshair;
+  background: #000;
+}
+#canvas[hidden] { display: none; }
+
 .empty { color: var(--muted); text-align: center; display: grid; gap: 6px; }
 .empty-icon { font-size: 34px; opacity: .35; }
 .hint { font-size: 12px; color: var(--muted); margin: 2px 0 0; }

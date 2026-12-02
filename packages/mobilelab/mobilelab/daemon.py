@@ -506,6 +506,9 @@ class Handler(BaseHTTPRequestHandler):
         if rest == "/stream.mjpeg" and method == "GET":
             d.relay_stream(session, self, fps=float((query.get("fps") or [session.cfg.max_fps])[0]))
             return
+        if rest == "/stream.avcc" and method == "GET":
+            d.relay_avcc(session, self)
+            return
         if rest == "/thumb.jpg" and method == "GET":
             payload = d.thumbnail(session)
             self._send(200, payload, "image/png")
@@ -806,6 +809,46 @@ class Daemon:
             return not handler.wfile.closed
         except Exception:  # noqa: BLE001
             return False
+
+    def relay_avcc(self, session: Session, handler: Handler) -> None:
+        """Pass serve-sim's H.264 chunks through untouched.
+
+        No re-framing and no hashing here: the browser's VideoDecoder needs the
+        exact bytes, and the encoder already shrinks a 334 KB JPEG frame to a few
+        kilobytes. If the platform has no AVCC endpoint this raises
+        UnsupportedOperation, which the client turns into a MJPEG fallback.
+        """
+        if session.status != "ready":
+            raise Conflict(f"session is {session.status}")
+        backend = session.backend
+        assert backend is not None
+        stream = getattr(backend, "stream_avcc", None)
+        if stream is None:
+            raise UnsupportedOperation("get_stream", session.platform,
+                                       "this backend has no AVCC stream")
+        chunks = stream()  # must raise here, before a 200 is committed
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/octet-stream")
+        handler.send_header("Cache-Control", "no-store, no-transform")
+        handler.send_header("Connection", "close")
+        handler.send_header("X-Accel-Buffering", "no")
+        handler.end_headers()
+        session.metrics["stream_clients"] += 1
+        session.metrics["avcc_clients"] = session.metrics.get("avcc_clients", 0) + 1
+        try:
+            for chunk in stream():
+                handler.wfile.write(chunk)
+                handler.wfile.flush()
+                session.metrics["bytes_served"] = session.metrics.get("bytes_served", 0) + len(chunk)
+                session.last_activity = time.time()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:  # noqa: BLE001
+            session.metrics["stream_errors"] = session.metrics.get("stream_errors", 0) + 1
+            self.log(f"avcc relay error: {type(exc).__name__}: {exc}")
+        finally:
+            session.metrics["stream_clients"] = max(0, session.metrics["stream_clients"] - 1)
+            handler.close_connection = True
 
     def _revoke(self, session_id: str) -> None:
         with self._tokens_lock:

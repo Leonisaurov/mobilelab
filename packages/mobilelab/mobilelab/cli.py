@@ -216,7 +216,8 @@ def cmd_daemon(args) -> int:
         daemon.log(f"using caller-supplied public origin: {public_url}")
     elif args.tunnel:
         base = f"http://{args.bind}:{args.port}"
-        tunnel = Tunnel(args.port, daemon.log)
+        tunnel = Tunnel(args.port, daemon.log,
+                        attempts=1 if args.tunnel_optional else 2)
         try:
             public_url = tunnel.start()
             daemon.tunnel = tunnel

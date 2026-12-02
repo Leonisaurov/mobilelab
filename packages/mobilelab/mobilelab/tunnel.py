@@ -36,7 +36,8 @@ URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 
 
 class Tunnel:
-    def __init__(self, local_port: int, log: Log, *, binary: Optional[str] = None):
+    def __init__(self, local_port: int, log: Log, *, binary: Optional[str] = None,
+                 attempts: int = 2):
         self.local_port = local_port
         self.log = log
         self.binary = binary or os.environ.get("MOBILELAB_CLOUDFLARED")
@@ -44,6 +45,7 @@ class Tunnel:
         self.public_url: Optional[str] = None
         self._thread: Optional[threading.Thread] = None
         self._error: Optional[str] = None
+        self.attempts = max(1, attempts)
 
     # ── binary resolution ───────────────────────────────────────────────────
     def _asset_name(self) -> str:
@@ -98,18 +100,18 @@ class Tunnel:
         return target
 
     # ── lifecycle ───────────────────────────────────────────────────────────
-    def start(self, timeout: float = 90.0) -> str:
+    def start(self, timeout: float = 60.0) -> str:
         last_error = None
-        for attempt in (1, 2):
+        for attempt in range(1, self.attempts + 1):
             try:
                 return self._start_once(timeout)
             except MobileLabError as exc:
                 last_error = exc
-                self.log(f"tunnel attempt {attempt} failed: {exc.message}")
+                self.log(f"tunnel attempt {attempt}/{self.attempts} failed: {exc.message}")
                 self.stop()
                 self.public_url = None
                 self._error = None
-                if attempt == 1:
+                if attempt < self.attempts:
                     time.sleep(5)
         assert last_error is not None
         raise last_error

@@ -72,7 +72,7 @@ fi
 ( cd "$ROOT" && "${ML[@]}" "${DAEMON_ARGS[@]}" >"$RUNS_DIR/daemon.out" 2>&1 ) &
 DAEMON_PID=$!
 
-for i in $(seq 1 90); do
+for i in $(seq 1 240); do
   if curl -sf -m 2 "http://127.0.0.1:$PORT/v1/health" >/dev/null 2>&1; then
     break
   fi

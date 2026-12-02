@@ -716,8 +716,9 @@ class IOSBackend(Backend):
         if any(ord(ch) > 0x7E for ch in text):
             raise UnsupportedOperation(
                 "type_text", "ios",
-                "this serve-sim build types through a US keyboard; non-ASCII text "
-                "needs serve-sim 0.1.50-beta (pasteboard route)")
+                "this serve-sim build has no /pasteboard route, so it can only type "
+                "through a US keyboard; non-ASCII text is refused rather than mangled "
+                "(install a build that serves /pasteboard to type Unicode)")
         binary = self._resolve_serve_sim()
         proc = run([binary, "type", "--stdin", "-d", self.device_id or ""],
                    timeout=90, check=False, input_bytes=text.encode())

@@ -66,6 +66,34 @@ the local offset and made every run look hours old.
 Only `up android` was exercised; `up ios` differs in the workflow name and in
 needing the macOS pool.
 
+### iOS — `up` blocks until the device is ready, then Unicode is refused honestly
+
+Run [`46987183775`](https://github.com/Leonisaurov/mobilelab/actions/runs/46987183775),
+`mobilelab up ios --ttl 20m --input runner=macos-15-intel --input demo_app=true`:
+
+```
+dispatched run 46987183775; waiting for the device
+  be88ff99cea2: booting
+  be88ff99cea2: ready            ← the command returned here, not at "booting"
+session be88ff99cea2 · ios · ready · iPhone · iOS 26.2 · 558 s left
+model iPhone 17 · boot 313.2 s · app_launch {"launched": "com.mobilelab.demo", "pid": 12286}
+routes: avcc, ax_act, ax_snapshot, buffer, screenshot
+```
+
+Non-ASCII typing on that device:
+
+```
+POST type_text {"text": "ñandú 日本語"}
+→ 501 unsupported_operation
+  "this serve-sim build has no /pasteboard route, so it can only type through a
+   US keyboard; non-ASCII text is refused rather than mangled"
+```
+
+That is the intended behaviour, verified against a live device rather than assumed:
+the route list has no `pasteboard`, so Unicode cannot be typed, and the caller is
+told why instead of getting a silent no-op. `mobilelab down ios` then stopped the
+session (`health` 502 afterwards).
+
 ## Verified end to end
 
 ### iOS — device, screen, tree, input, recording, auth
@@ -159,9 +187,7 @@ no artefacts) with MJPEG as the automatic fallback.
 
 | Claim | Why not |
 | --- | --- |
-| `mobilelab up ios` end to end | only `up android` was exercised; the iOS path needs the macOS pool |
-| MCP server driven by a real agent | the server starts and speaks the protocol; no end-to-end agent run is recorded |
-| iOS typing of non-ASCII | pinned beta supports it via pasteboard; only ASCII was exercised |
+| MCP interactive tools (tap, screenshot, logs) from a real agent | the handshake, the 19 tools and `list_sessions` were exercised; the rest was not driven by a model yet |
 | `launchctl` fallback inside `launch_app` | the Intel run's launch returned normally, so the retry path did not fire |
 
 ## Infrastructure observations worth keeping

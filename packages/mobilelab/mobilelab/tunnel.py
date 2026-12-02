@@ -49,11 +49,13 @@ class Tunnel:
     def _asset_name(self) -> str:
         system = platform.system().lower()
         machine = platform.machine().lower()
-        os_part = {"linux": "linux", "darwin": "darwin"}.get(system)
-        if not os_part:
-            raise EnvironmentBlocked(f"cloudflared not supported on {system}")
-        arch_part = "arm64" if machine in ("arm64", "aarch64") else "amd64"
-        return f"cloudflared-{os_part}-{arch_part}"
+        arch = "arm64" if machine in ("arm64", "aarch64") else "amd64"
+        if system == "linux":
+            return f"cloudflared-linux-{arch}"
+        if system == "darwin":
+            # macOS ships the binary inside a .tgz (there is no bare darwin asset)
+            return f"cloudflared-darwin-{arch}.tgz"
+        raise EnvironmentBlocked(f"cloudflared not supported on {system}")
 
     def ensure_binary(self) -> str:
         if self.binary and (os.path.isfile(self.binary) or shutil.which(self.binary)):
@@ -63,15 +65,35 @@ class Tunnel:
         if found:
             self.binary = found
             return found
-        self.log("cloudflared not installed; downloading a release binary")
+        version = os.environ.get("MOBILELAB_CLOUDFLARED_VERSION") or "latest"
         asset = self._asset_name()
-        url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/{asset}"
-        target = os.path.join(tempfile.gettempdir(), asset)
+        if version == "latest":
+            url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/{asset}"
+        else:
+            url = (f"https://github.com/cloudflare/cloudflared/releases/download/"
+                   f"{version}/{asset}")
+        workdir = tempfile.mkdtemp(prefix="mobilelab-cloudflared-")
+        download = os.path.join(workdir, asset)
+        self.log(f"downloading {url}")
         req = urllib.request.Request(url, headers={"User-Agent": "mobilelab"})
-        with urllib.request.urlopen(req, timeout=120) as resp, open(target, "wb") as fh:
+        with urllib.request.urlopen(req, timeout=180) as resp, open(download, "wb") as fh:
             shutil.copyfileobj(resp, fh)
+        target = os.path.join(workdir, "cloudflared")
+        if asset.endswith(".tgz"):
+            import tarfile
+            with tarfile.open(download, "r:gz") as tar:
+                member = next((m for m in tar.getmembers()
+                               if m.isfile() and m.name.endswith("cloudflared")), None)
+                if member is None:
+                    raise EnvironmentBlocked("cloudflared archive has no binary inside")
+                extracted = tar.extractfile(member)
+                assert extracted is not None
+                with open(target, "wb") as fh:
+                    shutil.copyfileobj(extracted, fh)
+        else:
+            shutil.move(download, target)
         os.chmod(target, 0o755)
-        self.log(f"downloaded {asset} ({os.path.getsize(target)} bytes)")
+        self.log(f"cloudflared ready: {target} ({os.path.getsize(target)} bytes)")
         self.binary = target
         return target
 

@@ -39,6 +39,19 @@ KEYCODES = {
 _ASCII_TEXT = re.compile(r"^[\x20-\x7e\t\n\r]*$")
 
 
+def _screenrecord_started(pid_probe: str, remote_size: str) -> bool:
+    """Is the take actually running?
+
+    `pidof`/`pgrep` can be unavailable or match the wrong thing on some images,
+    so a growing file on the device counts as evidence too. Either signal is
+    enough; silence from both is a failure worth reporting.
+    """
+    if (pid_probe or "").strip():
+        return True
+    size = (remote_size or "").strip()
+    return size.isdigit() and int(size) > 0
+
+
 class AndroidBackend(Backend):
     platform = "android"
     SUPPORTED: Dict[str, Optional[str]] = {
@@ -654,16 +667,27 @@ class AndroidBackend(Backend):
         cmd += ["shell", "screenrecord", "--time-limit", str(limit),
                 "--bit-rate", str(int(float(params.get("bitrate_mbps", 8)) * 1_000_000)),
                 remote]
-        self._rec_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                          stderr=subprocess.DEVNULL,
+        # Keep what screenrecord prints: without it a failure on the device is
+        # indistinguishable from a failure of ours.
+        log_path = self.artifact_path("screenrecord.log")
+        self._rec_log = open(log_path, "wb", buffering=0)
+        self._rec_proc = subprocess.Popen(cmd, stdout=self._rec_log,
+                                          stderr=subprocess.STDOUT,
                                           start_new_session=True)
         self._recording = {"active": True, "remote": remote, "started_at": time.time()}
-        time.sleep(1.5)
-        running = self._shell("pgrep", "-f", "screenrecord", check=False).strip()
+        time.sleep(2.0)
+        # Two independent signals: the process exists, and the file is growing.
+        running = self._shell("pidof", "screenrecord", check=False).strip()
         if not running:
+            running = self._shell("pgrep", "-x", "screenrecord", check=False).strip()
+        size = self._shell("stat", "-c", "%s", remote, check=False).strip()
+        if not _screenrecord_started(running, size):
             self._recording = {}
-            raise DeviceError("screenrecord did not start")
-        return {"recording": True, "remote": remote, "max_seconds": limit}
+            raise DeviceError("screenrecord did not start",
+                              detail={"probe": running, "bytes": size,
+                                      "log": tail_file(log_path, 2000)})
+        return {"recording": True, "remote": remote, "max_seconds": limit,
+                "pid": running or None, "bytes": int(size) if size.isdigit() else None}
 
     def stop_recording(self, params: Dict[str, Any]) -> Dict[str, Any]:
         if not self._recording.get("active"):
@@ -687,17 +711,30 @@ class AndroidBackend(Backend):
         self._adb("pull", remote, local, timeout=180, check=False)
         self._shell("rm", "-f", remote, check=False)
         self._recording = {}
+        log_path = self.artifact_path("screenrecord.log")
+        log = getattr(self, "_rec_log", None)
+        if log is not None:
+            try:
+                log.close()
+            except OSError:
+                pass
+            self._rec_log = None
         try:
             size = os.path.getsize(local)
         except OSError:
             size = 0
         if size < 1000:
-            raise DeviceError("screenrecord produced no video", detail={"path": local, "bytes": size})
+            raise DeviceError("screenrecord produced no video",
+                              detail={"path": local, "bytes": size,
+                                      "log": tail_file(log_path, 2000)})
         with open(local, "rb") as fh:
             head = fh.read(64)
         if b"ftyp" not in head:
-            raise DeviceError("pulled file is not an MP4", detail={"head": head.hex()})
-        return {"name": name, "path": local, "bytes": size}
+            raise DeviceError("pulled file is not an MP4",
+                              detail={"head": head.hex(),
+                                      "log": tail_file(log_path, 2000)})
+        return {"name": name, "path": local, "bytes": size,
+                "log": tail_file(log_path, 500)}
 
     # ── waiting ─────────────────────────────────────────────────────────────
     def wait_for_element(self, params: Dict[str, Any]) -> Dict[str, Any]:

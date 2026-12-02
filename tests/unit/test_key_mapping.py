@@ -60,3 +60,24 @@ class AndroidKeycodeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScreenrecordProbeTests(unittest.TestCase):
+    """A recording is running if the device says so — process or growing file."""
+
+    def test_pid_is_enough(self):
+        from mobilelab.android import _screenrecord_started
+        self.assertTrue(_screenrecord_started("1234", ""))
+
+    def test_file_size_is_enough_when_pid_probe_is_silent(self):
+        from mobilelab.android import _screenrecord_started
+        self.assertTrue(_screenrecord_started("", "48213"))
+
+    def test_zero_size_with_no_pid_is_not_a_recording(self):
+        from mobilelab.android import _screenrecord_started
+        self.assertFalse(_screenrecord_started("", "0"))
+        self.assertFalse(_screenrecord_started("", ""))
+
+    def test_garbage_from_a_missing_tool_is_not_evidence(self):
+        from mobilelab.android import _screenrecord_started
+        self.assertFalse(_screenrecord_started("", "stat: not found"))

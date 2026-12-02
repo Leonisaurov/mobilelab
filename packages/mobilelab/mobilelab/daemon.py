@@ -889,19 +889,34 @@ class WebAssets:
             return fh.read()
 
     def bootstrap_page(self) -> bytes:
+        """Minimal token gate.
+
+        The handler is attached *before* the fragment bootstrap runs: calling
+        requestSubmit() first made the browser do a native submit, reload without
+        the fragment and strand the user on an empty form.
+        """
         return (b"<!doctype html><meta charset=utf-8><title>MobileLab</title>"
+                b"<meta name=viewport content='width=device-width,initial-scale=1'>"
                 b"<body style='font:14px system-ui;background:#0b0f14;color:#dbe4ee;"
                 b"display:grid;place-items:center;height:100vh;margin:0'>"
-                b"<form id=f style='display:grid;gap:10px;min-width:280px'>"
+                b"<form id=f style='display:grid;gap:10px;min-width:300px'>"
                 b"<h3 style='margin:0'>MobileLab</h3>"
-                b"<input id=t placeholder='session token' style='padding:8px;border-radius:6px;"
-                b"border:1px solid #2a3644;background:#111a23;color:inherit'>"
-                b"<button style='padding:8px;border-radius:6px;border:0;background:#3b82f6;"
-                b"color:white'>Connect</button><small id=e style='color:#f87171'></small></form>"
-                b"<script>const h=location.hash;"
-                b"if(h.startsWith('#token=')){t.value=decodeURIComponent(h.slice(7));"
+                b"<input id=t type=password autocomplete=off placeholder='session token' "
+                b"style='padding:8px;border-radius:6px;border:1px solid #2a3644;"
+                b"background:#111a23;color:inherit'>"
+                b"<button style='padding:8px;border-radius:6px;border:0;"
+                b"background:#3b82f6;color:white'>Connect</button>"
+                b"<small id=e style='color:#f87171;min-height:1em'></small></form>"
+                b"<script>"
+                b"const f=document.getElementById('f'),i=document.getElementById('t'),"
+                b"e=document.getElementById('e');"
+                b"f.addEventListener('submit',async(ev)=>{ev.preventDefault();e.textContent='';"
+                b"try{const r=await fetch('/v1/auth',{method:'POST',"
+                b"headers:{'Content-Type':'application/json'},"
+                b"body:JSON.stringify({token:i.value.trim()})});"
+                b"if(r.ok){location.reload()}else{e.textContent='token rejected'}}"
+                b"catch(err){e.textContent='cannot reach the server'}});"
+                b"const h=location.hash;"
+                b"if(h.startsWith('#token=')){i.value=decodeURIComponent(h.slice(7));"
                 b"history.replaceState(null,'',location.pathname);f.requestSubmit()}"
-                b"f.onsubmit=async(e)=>{e.preventDefault();const r=await fetch('/v1/auth',"
-                b"{method:'POST',headers:{'Content-Type':'application/json'},"
-                b"body:JSON.stringify({token:t.value})});"
-                b"if(r.ok)location.reload();else e.textContent='rejected'};</script>")
+                b"</script>")

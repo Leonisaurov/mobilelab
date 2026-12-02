@@ -936,9 +936,10 @@ class IOSBackend(Backend):
                                    headers={"Accept": "application/octet-stream"}),
             timeout=30)
         self.log("avcc client attached")
+        read = getattr(resp, "read1", None) or resp.read  # read1 = whatever is ready, no 64 KB wait
         try:
             while True:
-                data = resp.read(65536)
+                data = read(65536)
                 if not data:
                     break
                 yield data

@@ -448,7 +448,19 @@ class IOSBackend(Backend):
             self.log("device already booted")
         else:
             run(["xcrun", "simctl", "boot", udid], timeout=180)
-        run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=300, check=True)
+        try:
+            run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=420, check=True)
+        except MobileLabError as exc:
+            # A simulator left shut down mid-session can wedge: bootstatus waits
+            # forever and the runner burns minutes. Erase + boot is the one
+            # recovery that works without a human, and it is destructive only to
+            # the simulator's own data (which a throwaway session does not keep).
+            self.log(f"bootstatus failed ({exc.message}); erasing {udid} and booting again")
+            run(["xcrun", "simctl", "shutdown", udid], timeout=120, check=False)
+            run(["xcrun", "simctl", "erase", udid], timeout=300, check=False)
+            run(["xcrun", "simctl", "boot", udid], timeout=240)
+            run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=420, check=True)
+            self.log(f"recovered {udid} after erase")
         # The accessibility bridge (serve-sim /ax, /ax/snapshot) needs the
         # Simulator GUI process; a purely headless boot renders frames and takes
         # HID input but reports "Accessibility unavailable on this simulator".

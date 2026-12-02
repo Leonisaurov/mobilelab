@@ -443,11 +443,32 @@ def _pick_dispatched_run(runs: List[Dict[str, Any]], dispatched_at: float) -> Op
     return best["databaseId"] if best else None
 
 
-def cmd_up(args) -> int:
-    """Launch the runner job, wait for the daemon, and report the session.
+def _pick_session(sessions: List[Dict[str, Any]], platform: str) -> Optional[Dict[str, Any]]:
+    """Reuse a device that is already up instead of booting a second one.
 
-    `start` talks to a daemon that already exists; this is the step before it —
-    the one a human otherwise does by hand with `gh workflow run`.
+    `up` blocks until the device is ready; if the caller is killed by its own
+    timeout, running `up` again must attach to the session that is still booting
+    rather than start another runner.
+    """
+    live = [s for s in sessions if s.get("platform") == platform
+            and s.get("status") in ("ready", "booting", "creating")]
+    for status in ("ready", "booting", "creating"):
+        for session in live:
+            if session.get("status") == status:
+                return session
+    return None
+
+
+def cmd_up(args) -> int:
+    """Bring a device up and do not return until it is ready.
+
+    Two properties matter more than the dispatch itself:
+
+    * it is **resumable** — if a session for this platform is already creating,
+      booting or ready, attach to it instead of booting a second device, so a
+      caller killed by its own timeout can simply run the command again;
+    * it **blocks until ready** — a boot that takes eight minutes is normal, and
+      returning "booting" would just move the polling to the caller.
     """
     platform = args.platform
     workflow = args.workflow or WORKFLOWS[platform]
@@ -467,98 +488,80 @@ def cmd_up(args) -> int:
 
     url, token, _session = resolve_connection(args)
     out = Out(args.json)
-    # A daemon that answers before we dispatch is a leftover from another run:
-    # say so instead of silently attaching to whatever it is serving.
-    existing = False
-    try:
-        with urllib.request.urlopen(f"{url}/v1/health", timeout=6) as resp:
-            existing = resp.status == 200
-    except Exception:  # noqa: BLE001 - not listening is the normal case
-        existing = False
-
-    dispatched_at = time.time()
-    proc = _gh(command)
-    if proc.returncode != 0:
-        raise MobileLabError(f"gh workflow run failed: {proc.stderr.strip() or proc.stdout.strip()}",
-                             code="state", status=500)
-
-    # Find the run we just queued: newest one created at/after the dispatch.
-    run_id = None
-    deadline = time.time() + 180
-    while run_id is None and time.time() < deadline:
-        listing = _gh(["gh", "run", "list", "-R", repo, "--workflow", workflow,
-                       "--limit", "5", "--json", "databaseId,status,createdAt"])
-        if listing.returncode == 0 and listing.stdout.strip():
-            try:
-                runs = json.loads(listing.stdout)
-            except ValueError:
-                runs = []
-            run_id = _pick_dispatched_run(runs, dispatched_at)
-        if run_id is None:
-            time.sleep(5)
-
-    started = time.time()
-
-    def reachable() -> bool:
-        """Any 2xx means the daemon is there, even if /v1/health is slow."""
-        for path, timeout in ((f"{url}/v1/health", 10), (f"{url}/v1/sessions", 25)):
-            req = urllib.request.Request(path, headers={"Authorization": f"Bearer {token}"})
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    if 200 <= resp.status < 300:
-                        return True
-            except HTTPError:
-                return True          # 401/403 still proves something is listening
-            except Exception:  # noqa: BLE001 - not up yet, or too slow to answer
-                continue
-        return False
-
-    while time.time() - started < args.wait:
-        if reachable():
-            break
-        time.sleep(10)
-    else:
-        raise MobileLabError(
-            f"the daemon did not answer at {url} within {int(args.wait)}s "
-            f"(run {run_id}); check `gh run view {run_id} --log`",
-            code="timeout", status=504)
-
-    # The workflow creates the device session itself; wait for it to be ready.
-    # Use the control token: a session token is scoped to its own session and
-    # would be refused for the session list.
     http = HttpClient(url, token, timeout=60)
-    session = None
-    busy = 0
-    while time.time() - started < args.wait:
+    say = (lambda *_a: None) if args.json else print
+
+    def poll_sessions() -> Optional[Dict[str, Any]]:
+        """The live session for this platform, or None. Never raises."""
         try:
             payload = http.json("GET", "/v1/sessions", timeout=60)
-        except MobileLabError as exc:
-            # A daemon in the middle of a cold boot can take tens of seconds to
-            # answer a trivial GET; that is not a reason to abandon the session.
-            busy += 1
-            if not args.json and busy % 3 == 1:
-                print(f"  daemon slow ({exc.code or 'timeout'}); still waiting")
-            time.sleep(10)
+        except MobileLabError:
+            return None
+        return _pick_session(payload.get("sessions") or [], platform)
+
+    started = time.time()
+    session = poll_sessions()
+    run_id: Optional[int] = None
+    if session is not None:
+        say(f"attaching to session {session['id']} ({session['status']})")
+    else:
+        dispatched_at = time.time()
+        proc = _gh(command)
+        if proc.returncode != 0:
+            raise MobileLabError(
+                f"gh workflow run failed: {proc.stderr.strip() or proc.stdout.strip()}",
+                code="state", status=500)
+        # Find the run we just queued: newest one created at/after the dispatch.
+        deadline = time.time() + 180
+        while run_id is None and time.time() < deadline:
+            listing = _gh(["gh", "run", "list", "-R", repo, "--workflow", workflow,
+                           "--limit", "5", "--json", "databaseId,status,createdAt"])
+            if listing.returncode == 0 and listing.stdout.strip():
+                try:
+                    runs = json.loads(listing.stdout)
+                except ValueError:
+                    runs = []
+                run_id = _pick_dispatched_run(runs, dispatched_at)
+            if run_id is None:
+                time.sleep(5)
+        say(f"dispatched run {run_id}; waiting for the device")
+
+    # One loop for the whole wait: the daemon appearing and the session becoming
+    # ready are the same question ("can I use it yet?"), and a slow daemon during
+    # a cold boot must not be mistaken for a dead one.
+    last_status = None
+    while time.time() - started < args.wait:
+        session = poll_sessions()
+        if session is None:
+            if time.time() - started > 5:
+                say("  waiting for the daemon")
+            time.sleep(8)
             continue
-        busy = 0
-        ready = [s for s in payload.get("sessions", [])
-                 if s.get("status") in ("ready", "booting", "creating")]
-        if ready:
-            session = ready[0]
-            if session["status"] == "ready":
-                break
+        if session["status"] != last_status:
+            say(f"  {session['id']}: {session['status']}")
+            last_status = session["status"]
+        if session["status"] == "ready":
+            break
         time.sleep(8)
+
+    if session and session["status"] == "failed":
+        err = session.get("error") or {}
+        raise MobileLabError(
+            f"session {session['id']} failed: {err.get('message') or err.get('error') or 'unknown'}",
+            code=err.get("error", "device_error"), status=err.get("status", 502),
+            detail=err.get("detail"))
 
     profile = load_profile()
     if session:
         remember_session(profile, url, session, None)
         save_profile(profile)
-    if existing and not args.json:
-        print(f"note: a daemon was already serving {url}; the session above may "
-              f"predate this run (run {run_id})")
-    out.emit({"run": run_id, "url": url, "session": session,
-              "existing_daemon": existing})
-    return EXIT_OK if session and session["status"] == "ready" else EXIT_STATE
+    out.emit({"run": run_id, "url": url, "session": session})
+    if not session or session["status"] != "ready":
+        raise MobileLabError(
+            f"the device did not become ready within {int(args.wait)}s"
+            + (f" (run {run_id})" if run_id else ""),
+            code="timeout", status=504)
+    return EXIT_OK
 
 
 def cmd_down(args) -> int:

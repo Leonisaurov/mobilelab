@@ -83,6 +83,8 @@ class Server:
                 "ttl": {"type": "string", "description": "lifetime, e.g. 30m"},
                 "app_path": {"type": "string", "description": "path on the runner to a .app/.apk"},
                 "bundle_id": {"type": "string"},
+                "timeout_seconds": {"type": "number",
+                                    "description": "how long to wait for the device (default 900)"},
             }, "required": ["platform"]},
             lambda a: self._start(a))
 
@@ -203,22 +205,59 @@ class Server:
 
     # ── handlers ────────────────────────────────────────────────────────────
     def _start(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Boot a device and wait for it, attaching to one that already exists.
+
+        An agent should not have to poll: this returns a ready session or raises
+        with the reason. If the agent's own timeout kills the process, calling it
+        again attaches to the session that is still booting.
+        """
         import time as _time
-        body: Dict[str, Any] = {"platform": args["platform"]}
-        for key in ("device", "runtime", "ttl"):
-            if args.get(key):
-                body[key] = args[key]
-        if args.get("bundle_id"):
-            body["bundle_id"] = args["bundle_id"]
-        if args.get("app_path"):
-            body["app"] = args["app_path"]
-        payload = self.http.json("POST", "/v1/sessions", body=body, timeout=60)
-        session = payload["session"]
-        deadline = _time.time() + 420
+
+        platform = args["platform"]
+        # `or 900` would swallow an explicit 0; only default when absent.
+        budget = 900.0 if args.get("timeout_seconds") is None else float(args["timeout_seconds"])
+
+        existing = self._live_session(platform)
+        if existing is not None:
+            session = existing
+        else:
+            body: Dict[str, Any] = {"platform": platform}
+            for key in ("device", "runtime", "ttl"):
+                if args.get(key):
+                    body[key] = args[key]
+            if args.get("bundle_id"):
+                body["bundle_id"] = args["bundle_id"]
+            if args.get("app_path"):
+                body["app"] = args["app_path"]
+            payload = self.http.json("POST", "/v1/sessions", body=body, timeout=60)
+            session = payload["session"]
+
+        deadline = _time.time() + budget
         while session["status"] in ("creating", "booting") and _time.time() < deadline:
             _time.sleep(2)
             session = self.http.json("GET", f"/v1/sessions/{session['id']}")["session"]
+        if session["status"] == "failed":
+            err = session.get("error") or {}
+            raise MobileLabError(
+                f"session {session['id']} failed: {err.get('message') or err.get('error')}",
+                code=err.get("error", "device_error"), status=err.get("status", 502))
+        if session["status"] != "ready":
+            raise MobileLabError(
+                f"device not ready after {int(budget)}s ({session['status']}); "
+                f"call again to keep waiting on session {session['id']}",
+                code="timeout", status=504)
         return {"session": session}
+
+    def _live_session(self, platform: str) -> Optional[Dict[str, Any]]:
+        try:
+            payload = self.http.json("GET", "/v1/sessions", timeout=60)
+        except MobileLabError:
+            return None
+        for status in ("ready", "booting", "creating"):
+            for session in payload.get("sessions") or []:
+                if session.get("platform") == platform and session.get("status") == status:
+                    return session
+        return None
 
     def _screenshot(self, args: Dict[str, Any]) -> List[Dict[str, Any]]:
         sid = self._session(args.get("session_id"))

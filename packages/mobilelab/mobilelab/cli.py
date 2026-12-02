@@ -533,8 +533,9 @@ def cmd_up(args) -> int:
     while time.time() - started < args.wait:
         session = poll_sessions()
         if session is None:
-            if time.time() - started > 5:
-                say("  waiting for the daemon")
+            waited = int(time.time() - started)
+            if waited >= 5 and waited % 40 < 8:   # roughly every 40 s, not every poll
+                say(f"  waiting for the daemon ({waited}s)")
             time.sleep(8)
             continue
         if session["status"] != last_status:

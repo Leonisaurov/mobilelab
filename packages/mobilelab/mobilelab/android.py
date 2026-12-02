@@ -135,18 +135,20 @@ class AndroidBackend(Backend):
         out: List[Dict[str, Any]] = []
         if not os.path.isdir(root):
             return out
-        for api in sorted(os.listdir(root)):
-            api_dir = os.path.join(root, api)
-            if not os.path.isdir(api_dir):
+        for api_dir in sorted(os.listdir(root)):
+            api_path = os.path.join(root, api_dir)
+            if not os.path.isdir(api_path):
                 continue
-            for tag in sorted(os.listdir(api_dir)):
-                tag_dir = os.path.join(api_dir, tag)
+            # directory is "android-35", "android-35-ext9", ...; api_level is "35"
+            api_level = api_dir[len("android-"):] if api_dir.startswith("android-") else api_dir
+            for tag in sorted(os.listdir(api_path)):
+                tag_dir = os.path.join(api_path, tag)
                 if not os.path.isdir(tag_dir):
                     continue
                 for arch in sorted(os.listdir(tag_dir)):
                     if os.path.isdir(os.path.join(tag_dir, arch)):
-                        out.append({"id": f"system-images;android-{api};{tag};{arch}",
-                                    "api_level": api, "tag": tag, "arch": arch,
+                        out.append({"id": f"system-images;{api_dir};{tag};{arch}",
+                                    "api_level": api_level, "tag": tag, "arch": arch,
                                     "platform": "android"})
         return out
 

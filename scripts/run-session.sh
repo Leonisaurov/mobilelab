@@ -83,7 +83,8 @@ for i in $(seq 1 90); do
 done
 curl -sf -m 5 "http://127.0.0.1:$PORT/v1/health" >/dev/null || { tail -40 "$RUNS_DIR/daemon.out"; exit 1; }
 
-SERVER_URL="$(python3 - "$RUNS_DIR" <<'PY'
+SERVER_URL="http://127.0.0.1:$PORT"
+PUBLISH_URL="$(python3 - "$RUNS_DIR" <<'PY'
 import json, os, sys
 root = sys.argv[1]
 path = os.path.join(root, "connection.json")
@@ -93,17 +94,33 @@ else:
     print("http://127.0.0.1:8787")
 PY
 )"
-echo "server_url=$SERVER_URL"
-python3 - "$RUNS_DIR" "$TOKEN" "$SERVER_URL" "$MODE" <<'PY'
+echo "local_control_url=$SERVER_URL"
+echo "publish_url=$PUBLISH_URL"
+# Local control never goes through the tunnel: the runner can always talk to
+# 127.0.0.1, and a proxy in the path only adds failure modes. The public URL is
+# what clients get (and what e2e-remote.yml proves end to end).
+python3 - "$RUNS_DIR" "$TOKEN" "$PUBLISH_URL" "$SERVER_URL" "$MODE" <<'PY'
 import json, os, sys
-root, token, url, mode = sys.argv[1:5]
-bundle = {"base_url": url, "token": token, "mode": mode,
-          "viewer": f"{url}/#token={token}"}
+root, token, public, local, mode = sys.argv[1:6]
+bundle = {"base_url": public, "local_url": local, "token": token, "mode": mode,
+          "viewer": f"{public}/#token={token}"}
 open(os.path.join(root, "client.json"), "w").write(json.dumps(bundle, indent=2))
 PY
 
-# Tunnel URL needs a moment to resolve publicly.
-if [ "$RUN_TUNNEL" = "1" ]; then sleep 5; fi
+# Tunnel URLs need a moment to resolve publicly; wait for the API to answer
+# through the real hostname before any session work starts.
+if [ "$RUN_TUNNEL" = "1" ]; then
+  for i in $(seq 1 30); do
+    if curl -sf -m 5 "$PUBLISH_URL/v1/health" >/dev/null 2>&1; then
+      echo "public API reachable after ${i} tries"
+      break
+    fi
+    sleep 2
+  done
+  if ! curl -sf -m 5 "$PUBLISH_URL/v1/health" >/dev/null 2>&1; then
+    echo "WARNING: public API not reachable yet; continuing (loopback still works)"
+  fi
+fi
 
 echo "== creating session =="
 START_ARGS=(--server "$SERVER_URL" --token "$TOKEN" start "$PLATFORM"
@@ -154,13 +171,13 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "| session | \`$SESSION_ID\` |"
     echo "| device | \`${DEVICE:-auto}\` |"
     echo "| runtime | \`${RUNTIME:-auto}\` |"
-    echo "| api | \`$SERVER_URL\` |"
+    echo "| api | \`$PUBLISH_URL\` |"
     echo "| tunnel | \`$RUN_TUNNEL\` |"
     echo ""
     echo "Connect from any machine:"
     echo ""
     echo '```sh'
-    echo "export MOBILELAB_URL=$SERVER_URL"
+    echo "export MOBILELAB_URL=$PUBLISH_URL"
     echo "export MOBILELAB_TOKEN=<token from the client.json artifact or step log>"
     echo "export MOBILELAB_SESSION=$SESSION_ID"
     echo "mobilelab status"

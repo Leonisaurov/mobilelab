@@ -75,12 +75,20 @@ def session_token_for(profile: Dict[str, Any], url: str, sid: Optional[str]) -> 
 
 def remember_session(profile: Dict[str, Any], url: str, session: Dict[str, Any],
                      token: Optional[str]) -> None:
-    if not token:
-        return
+    """Record a session locally.
+
+    The token is optional: a session created by `mobilelab up` comes from the
+    workflow, which never hands its per-session token back here. Keeping the id
+    (without a token) still makes it the default target for later commands, which
+    then fall back to the control token.
+    """
     sessions = profile.setdefault("sessions", {})
-    sessions[session["id"]] = {"url": url, "token": token,
-                               "expires_at": session.get("expires_at"),
-                               "platform": session.get("platform")}
+    entry = {"url": url, "expires_at": session.get("expires_at"),
+             "platform": session.get("platform")}
+    if token:
+        entry["token"] = token
+    sessions[session["id"]] = entry
+    profile["session"] = session["id"]
 
 
 def forget_sessions(profile: Dict[str, Any], dead: set) -> bool:
@@ -214,13 +222,27 @@ def cmd_connect(args) -> int:
     token = getattr(args, "token", None)
     if not token:
         raise MobileLabError("connect needs --token", code="usage", status=2)
+    # Save first: the normal sequence is `connect` → `up`, and at that point no
+    # daemon exists yet, so a failed probe must not throw the credentials away.
+    profile = load_profile()
+    profile.update({"url": url, "token": token})
+    if getattr(args, "session", None):
+        profile["session"] = args.session
+    save_profile(profile)
     probe = HttpClient(url, token, timeout=20)
-    health = probe.json("GET", "/v1/health")
+    try:
+        health = probe.json("GET", "/v1/health")
+        me = probe.json("GET", "/v1/capabilities")
+    except MobileLabError as exc:
+        # A proxy in front of a dead daemon answers with an HTML error page; do
+        # not print a wall of markup at the user.
+        reason = " ".join(re.sub(r"<[^>]+>", " ", exc.message or "").split())[:120]
+        print(f"saved {url} (profile: {PROFILE_PATH}, 0600)")
+        print(f"note: {url} is not answering yet ({reason or exc.code}); "
+              f"`mobilelab up ios|android` starts one")
+        return EXIT_OK
     if not health.get("ok"):
         raise MobileLabError("server did not answer /v1/health", code="connection_failed", status=502)
-    me = probe.json("GET", "/v1/capabilities")
-    profile = {"url": url, "token": token, "session": getattr(args, "session", None)}
-    save_profile(profile)
     print(f"connected to {url} (mobilelab {me.get('version')}, {len(me.get('operations') or [])} operations)")
     print(f"profile: {PROFILE_PATH} (0600)")
     if getattr(args, "session", None):
@@ -399,6 +421,27 @@ def repo_slug(explicit: Optional[str]) -> str:
         "or set MOBILELAB_REPO", code="usage", status=2)
 
 
+def _pick_dispatched_run(runs: List[Dict[str, Any]], dispatched_at: float) -> Optional[int]:
+    """Which of these runs did we just queue?
+
+    `gh run list` returns UTC; comparing it with a local clock needs
+    `calendar.timegm`, not `time.mktime` (which would shift by the timezone
+    offset and make every run look hours old).
+    """
+    import calendar
+
+    best: Optional[Dict[str, Any]] = None
+    for run in runs:
+        created = run.get("createdAt") or ""
+        try:
+            stamp = float(calendar.timegm(time.strptime(created, "%Y-%m-%dT%H:%M:%SZ")))
+        except (ValueError, TypeError):
+            continue
+        if stamp >= dispatched_at - 120 and (best is None or run["databaseId"] > best["databaseId"]):
+            best = run
+    return best["databaseId"] if best else None
+
+
 def cmd_up(args) -> int:
     """Launch the runner job, wait for the daemon, and report the session.
 
@@ -421,26 +464,35 @@ def cmd_up(args) -> int:
         print(" ".join(command))
         return EXIT_OK
 
-    url, _token, _session = resolve_connection(args)
+    url, token, _session = resolve_connection(args)
     out = Out(args.json)
+    # A daemon that answers before we dispatch is a leftover from another run:
+    # say so instead of silently attaching to whatever it is serving.
+    existing = False
+    try:
+        with urllib.request.urlopen(f"{url}/v1/health", timeout=6) as resp:
+            existing = resp.status == 200
+    except Exception:  # noqa: BLE001 - not listening is the normal case
+        existing = False
+
+    dispatched_at = time.time()
     proc = _gh(command)
     if proc.returncode != 0:
         raise MobileLabError(f"gh workflow run failed: {proc.stderr.strip() or proc.stdout.strip()}",
                              code="state", status=500)
 
-    # Find the run we just queued (the newest one for this workflow).
+    # Find the run we just queued: newest one created at/after the dispatch.
     run_id = None
     deadline = time.time() + 180
     while run_id is None and time.time() < deadline:
         listing = _gh(["gh", "run", "list", "-R", repo, "--workflow", workflow,
-                       "--limit", "1", "--json", "databaseId,status"])
+                       "--limit", "5", "--json", "databaseId,status,createdAt"])
         if listing.returncode == 0 and listing.stdout.strip():
             try:
                 runs = json.loads(listing.stdout)
             except ValueError:
                 runs = []
-            if runs:
-                run_id = runs[0]["databaseId"]
+            run_id = _pick_dispatched_run(runs, dispatched_at)
         if run_id is None:
             time.sleep(5)
 
@@ -460,7 +512,9 @@ def cmd_up(args) -> int:
             code="timeout", status=504)
 
     # The workflow creates the device session itself; wait for it to be ready.
-    http = client(args)
+    # Use the control token: a session token is scoped to its own session and
+    # would be refused for the session list.
+    http = HttpClient(url, token, timeout=30)
     session = None
     while time.time() - started < args.wait:
         payload = http.json("GET", "/v1/sessions", timeout=30)
@@ -476,7 +530,11 @@ def cmd_up(args) -> int:
     if session:
         remember_session(profile, url, session, None)
         save_profile(profile)
-    out.emit({"run": run_id, "url": url, "session": session})
+    if existing and not args.json:
+        print(f"note: a daemon was already serving {url}; the session above may "
+              f"predate this run (run {run_id})")
+    out.emit({"run": run_id, "url": url, "session": session,
+              "existing_daemon": existing})
     return EXIT_OK if session and session["status"] == "ready" else EXIT_STATE
 
 

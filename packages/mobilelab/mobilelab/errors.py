@@ -49,6 +49,13 @@ class Unauthorized(MobileLabError):
     status = 401
 
 
+class Forbidden(MobileLabError):
+    """Authenticated, but not allowed to touch this object."""
+
+    code = "forbidden"
+    status = 403
+
+
 class NotFound(MobileLabError):
     code = "not_found"
     status = 404

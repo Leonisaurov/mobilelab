@@ -58,6 +58,39 @@ def load_profile() -> Dict[str, Any]:
         return {}
 
 
+def session_token_for(profile: Dict[str, Any], url: str, sid: Optional[str]) -> Optional[str]:
+    """The session-scoped token for this URL/session, if it is still usable."""
+    if not sid:
+        return None
+    entry = (profile.get("sessions") or {}).get(sid)
+    if not entry or entry.get("url") != url:
+        return None
+    expires = entry.get("expires_at") or 0
+    if expires and time.time() > expires:
+        return None
+    return entry.get("token")
+
+
+def remember_session(profile: Dict[str, Any], url: str, session: Dict[str, Any],
+                     token: Optional[str]) -> None:
+    if not token:
+        return
+    sessions = profile.setdefault("sessions", {})
+    sessions[session["id"]] = {"url": url, "token": token,
+                               "expires_at": session.get("expires_at"),
+                               "platform": session.get("platform")}
+
+
+def forget_sessions(profile: Dict[str, Any], dead: set) -> bool:
+    sessions = profile.get("sessions") or {}
+    changed = False
+    for sid in list(sessions):
+        if sid in dead:
+            sessions.pop(sid, None)
+            changed = True
+    return changed
+
+
 def save_profile(profile: Dict[str, Any]) -> None:
     os.makedirs(PROFILE_DIR, mode=0o700, exist_ok=True)
     write_json_file(PROFILE_PATH, profile)
@@ -82,9 +115,13 @@ def resolve_connection(args) -> tuple:
     return url, token, session
 
 
-def client(args) -> HttpClient:
-    url, token, _ = resolve_connection(args)
-    return HttpClient(url, token, timeout=getattr(args, "timeout", 120) or 120)
+def client(args, session_id: Optional[str] = None) -> HttpClient:
+    url, token, profile_session = resolve_connection(args)
+    profile = load_profile()
+    session_token = session_token_for(profile, url, session_id or profile_session)
+    # Prefer the narrow per-session token; fall back to the control token.
+    return HttpClient(url, session_token or token,
+                      timeout=getattr(args, "timeout", 120) or 120)
 
 
 # ── output helpers ─────────────────────────────────────────────────────────
@@ -162,7 +199,7 @@ def pick_session(args) -> str:
 
 def run_op(args, op: str, params: Dict[str, Any], out: Out) -> Any:
     sid = pick_session(args)
-    payload = client(args).json("POST", f"/v1/sessions/{sid}/ops",
+    payload = client(args, sid).json("POST", f"/v1/sessions/{sid}/ops",
                                 body={"op": op, "args": params})
     out.emit({"session": sid, "op": op, "result": payload.get("result"),
               "seconds": payload.get("seconds")})
@@ -304,6 +341,10 @@ def cmd_start(args) -> int:
     # a long request off. Create, then poll.
     payload = http.json("POST", "/v1/sessions", body=body, timeout=60)
     session = payload["session"]
+    url, _admin, _s = resolve_connection(args)
+    profile = load_profile()
+    remember_session(profile, url, session, payload.get("session_token"))
+    save_profile(profile)
     deadline = time.time() + wait
     while wait > 0 and session["status"] in ("creating", "booting") and time.time() < deadline:
         time.sleep(2.0)
@@ -320,7 +361,16 @@ def cmd_start(args) -> int:
 
 
 def cmd_sessions(args) -> int:
-    Out(args.json).emit(client(args).json("GET", "/v1/sessions"))
+    payload = client(args).json("GET", "/v1/sessions")
+    url, _admin, _s = resolve_connection(args)
+    profile = load_profile()
+    live = {s["id"] for s in payload.get("sessions", [])
+            if s.get("status") in ("creating", "booting", "ready", "stopping")}
+    dead = {sid for sid, entry in (profile.get("sessions") or {}).items()
+            if entry.get("url") == url and sid not in live}
+    if forget_sessions(profile, dead):
+        save_profile(profile)
+    Out(args.json).emit(payload)
     return EXIT_OK
 
 

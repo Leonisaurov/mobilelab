@@ -28,8 +28,11 @@ PROTOCOL_VERSION = "2025-06-18"
 
 
 class Server:
-    def __init__(self, http: HttpClient):
+    def __init__(self, http: HttpClient, profile_token_for=None):
         self.http = http
+        #: optional resolver (session_id) -> session-scoped token, so the agent's
+        #: calls use the narrow token and the agent never sees either one.
+        self._token_for = profile_token_for
         self.tools: Dict[str, Dict[str, Any]] = {}
         self._register()
 
@@ -49,9 +52,15 @@ class Server:
             + ", ".join(f"{s['id']}({s['status']})" for s in sessions),
             code="bad_request", status=400)
 
+    def _client(self, sid: Optional[str]) -> HttpClient:
+        if not self._token_for or not sid:
+            return self.http
+        token = self._token_for(sid)
+        return HttpClient(self.http.base_url, token, timeout=self.http.timeout) if token else self.http
+
     def _op(self, sid: Optional[str], op: str, **args: Any) -> Dict[str, Any]:
         session = self._session(sid)
-        payload = self.http.json("POST", f"/v1/sessions/{session}/ops",
+        payload = self._client(session).json("POST", f"/v1/sessions/{session}/ops",
                                  body={"op": op, "args": args}, timeout=300)
         return payload
 
@@ -189,7 +198,8 @@ class Server:
 
         self.add("mobilelab_stop_session", "Stop the session and release the device.",
                  {"type": "object", "properties": {"session_id": sid}},
-                 lambda a: self.http.json("DELETE", f"/v1/sessions/{self._session(a.get('session_id'))}"))
+                 lambda a: self._client(self._session(a.get("session_id"))).json(
+                     "DELETE", f"/v1/sessions/{self._session(a.get('session_id'))}"))
 
     # ── handlers ────────────────────────────────────────────────────────────
     def _start(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -212,9 +222,10 @@ class Server:
 
     def _screenshot(self, args: Dict[str, Any]) -> List[Dict[str, Any]]:
         sid = self._session(args.get("session_id"))
-        self.http.json("POST", f"/v1/sessions/{sid}/ops",
-                       body={"op": "screenshot", "args": {"name": "mcp-shot.png"}})
-        blob = self.http.get_bytes(f"/v1/sessions/{sid}/artifacts/mcp-shot.png")
+        api = self._client(sid)
+        api.json("POST", f"/v1/sessions/{sid}/ops",
+                 body={"op": "screenshot", "args": {"name": "mcp-shot.png"}})
+        blob = api.get_bytes(f"/v1/sessions/{sid}/artifacts/mcp-shot.png")
         return [
             {"type": "image", "data": base64.b64encode(blob).decode(), "mimeType": "image/png"},
             {"type": "text", "text": json.dumps({"bytes": len(blob), "session": sid})},
@@ -307,11 +318,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--server", default=os.environ.get("MOBILELAB_URL"))
     parser.add_argument("--token", default=os.environ.get("MOBILELAB_TOKEN"))
     args = parser.parse_args(argv)
-    if not args.server or not args.token:
-        print("mobilelab-mcp needs --server/--token or MOBILELAB_URL/MOBILELAB_TOKEN",
+    server_url, admin_token = args.server, args.token
+    token_for = None
+    if not server_url or not admin_token:
+        # Fall back to the CLI profile so an agent host needs no environment setup.
+        try:
+            from .cli import PROFILE_PATH, load_profile, session_token_for
+            profile = load_profile()
+            server_url = server_url or profile.get("url")
+            admin_token = admin_token or profile.get("token")
+            token_for = lambda sid: session_token_for(profile, server_url, sid)  # noqa: E731
+        except Exception:  # noqa: BLE001 - profile is optional
+            pass
+    if not server_url or not admin_token:
+        print("mobilelab-mcp needs --server/--token, MOBILELAB_URL/MOBILELAB_TOKEN, "
+              f"or a profile written by `mobilelab login` ({PROFILE_PATH if 'PROFILE_PATH' in dir() else '~/.config/mobilelab/profile.json'})",
               file=sys.stderr)
         return 2
-    Server(HttpClient(args.server, args.token, timeout=120)).serve_stdio()
+    Server(HttpClient(server_url, admin_token, timeout=120), token_for).serve_stdio()
     return 0
 
 

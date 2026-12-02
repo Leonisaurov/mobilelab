@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import __version__
 from .android import AndroidBackend
 from .base import ALL_OPS, DAEMON_OPS, Backend, SessionConfig
-from .errors import (BadRequest, Conflict, MobileLabError, NotFound,
+from .errors import (BadRequest, Conflict, Forbidden, MobileLabError, NotFound,
                      Unauthorized, UnsupportedOperation)
 from .ios import IOSBackend
 from .util import Log, parse_duration, tail_file, write_json_file
@@ -219,6 +219,7 @@ class SessionManager:
         self._stop_session(session, "requested")
         return session.public()
 
+
     def _stop_session(self, session: Session, reason: str) -> None:
         with session.lock:
             was_failed = session.status == "failed"
@@ -236,6 +237,7 @@ class SessionManager:
                     if session.log:
                         session.log(f"teardown error: {exc}")
             session.status = "failed" if was_failed else "stopped"
+            # the session's bearer token dies with it
             if session.log:
                 session.log(f"session stopped ({reason})")
         self._write_session_summary(session, reason)
@@ -341,7 +343,8 @@ class Handler(BaseHTTPRequestHandler):
                 return urllib.parse.unquote(value)
         return None
 
-    def _check_auth(self, *, allow_query: bool = False) -> None:
+    def _check_auth(self, *, allow_query: bool = False) -> Tuple[str, Optional[str]]:
+        """Authenticate and return ("admin", None) or ("session", session_id)."""
         d = self.daemon
         presented = None
         header = self.headers.get("Authorization") or ""
@@ -352,11 +355,14 @@ class Handler(BaseHTTPRequestHandler):
         elif allow_query:
             query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             presented = (query.get("token") or [None])[0]
-        if presented and secrets.compare_digest(presented, d.token):
-            d.record_auth(len(presented) > 0)
-            return
-        d.record_auth(False)
-        raise Unauthorized("missing or invalid token")
+        role = d.role_for(presented)
+        if role is None:
+            d.record_auth(False)
+            raise Unauthorized("missing or invalid token")
+        d.record_auth(True)
+        self.role = role[0]
+        self.session_scope = role[1]
+        return role
 
     # ── routing ─────────────────────────────────────────────────────────────
     def do_GET(self) -> None:  # noqa: N802
@@ -446,17 +452,23 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/v1/sessions":
             if method == "POST":
+                self._require_admin()
                 body = self._read_body()
                 if not isinstance(body, dict):
                     raise BadRequest("body must be a JSON object")
                 session = d.manager.create(body)
+                session_token = d.mint_session_token(session.id)
                 wait = float((query.get("wait") or [0])[0] or 0)
                 if wait > 0:
                     deadline = time.time() + min(wait, 900)
                     while time.time() < deadline and session.status in ("creating", "booting"):
                         time.sleep(0.5)
                 self._json(202 if session.status in ("creating", "booting") else 201,
-                           {"session": session.public()})
+                           {"session": session.public(), "session_token": session_token})
+                return
+            if self.role == "session":
+                own = d.manager.get(self.session_scope or "")
+                self._json(200, {"sessions": [own.public()]})
                 return
             self._json(200, {"sessions": [s.public() for s in d.manager.sessions.values()]})
             return
@@ -469,13 +481,14 @@ class Handler(BaseHTTPRequestHandler):
         if not match:
             raise NotFound(f"no route for {path}")
         sid, rest = match.group(1), match.group(2) or ""
+        self._require_scope(sid)
         session = d.manager.get(sid)
 
         if rest == "" and method == "GET":
             self._json(200, {"session": session.public()})
             return
         if rest == "" and method == "DELETE":
-            self._json(200, {"session": d.manager.stop(sid)})
+            self._json(200, {"session": d.stop_session(sid)})
             return
         if rest == "/ops":
             if method == "GET":
@@ -525,6 +538,15 @@ class Handler(BaseHTTPRequestHandler):
 
         raise NotFound(f"no route for {path}{rest}")
 
+    def _require_scope(self, session_id: str) -> None:
+        """A session token may only touch its own session."""
+        if self.role == "session" and self.session_scope != session_id:
+            raise Forbidden("this token belongs to another session")
+
+    def _require_admin(self) -> None:
+        if self.role != "admin":
+            raise Forbidden("this operation needs the control token")
+
     def _has_token(self) -> bool:
         for value in (self.headers.get("Authorization"), self._cookie_token()):
             if not value:
@@ -563,7 +585,12 @@ class Daemon:
                  public_origin: Optional[str] = None, max_upload: int = 512 * 1024 * 1024):
         self.bind = bind
         self.port = port
+        #: Control token: may create/stop sessions. Treat as an admin credential.
         self.token = token or secrets.token_urlsafe(32)
+        #: Per-session bearer tokens: full device control for exactly one session,
+        #: minted when the session is created and revoked when it is torn down.
+        self.session_tokens: Dict[str, str] = {}
+        self._tokens_lock = threading.Lock()
         self.verbose = verbose
         self.public_origin = public_origin
         self.max_upload = max_upload
@@ -582,6 +609,29 @@ class Daemon:
         self.httpd: Optional[ThreadingHTTPServer] = None
 
     # ── auth bookkeeping ────────────────────────────────────────────────────
+    # ── token registry ──────────────────────────────────────────────────────
+    def mint_session_token(self, session_id: str) -> str:
+        token = secrets.token_urlsafe(32)
+        with self._tokens_lock:
+            self.session_tokens[session_id] = token
+        return token
+
+    def revoke_session_token(self, session_id: str) -> None:
+        with self._tokens_lock:
+            self.session_tokens.pop(session_id, None)
+
+    def role_for(self, presented: Optional[str]) -> Optional[Tuple[str, Optional[str]]]:
+        """Return ("admin", None) or ("session", session_id) for a token."""
+        if not presented:
+            return None
+        if secrets.compare_digest(presented, self.token):
+            return ("admin", None)
+        with self._tokens_lock:
+            for sid, token in self.session_tokens.items():
+                if secrets.compare_digest(presented, token):
+                    return ("session", sid)
+        return None
+
     def record_auth(self, ok: bool) -> None:
         with self._auth_lock:
             if ok:
@@ -715,6 +765,25 @@ class Daemon:
             session.metrics["stream_clients"] = max(0, session.metrics["stream_clients"] - 1)
             handler.close_connection = True
 
+    def _revoke(self, session_id: str) -> None:
+        with self._tokens_lock:
+            self.session_tokens.pop(session_id, None)
+
+    def stop_session(self, sid: str) -> Dict[str, Any]:
+        """Stop a session and drop its bearer token in the same step."""
+        public = self.manager.stop(sid)
+        self._revoke(sid)
+        return public
+
+    def _prune_tokens(self) -> None:
+        """Invariant: a token exists only while its session is alive."""
+        alive = {s.id for s in self.manager.sessions.values()
+                 if s.status in ("creating", "booting", "ready", "stopping")}
+        with self._tokens_lock:
+            for sid in list(self.session_tokens):
+                if sid not in alive:
+                    self.session_tokens.pop(sid, None)
+
     def probe_stream(self, session: Session, seconds: float = 4.0) -> Dict[str, Any]:
         """Bounded read of the device stream — tells a real relay from a silent one."""
         backend = session.backend
@@ -789,6 +858,7 @@ class Daemon:
             while not self._stop.is_set():
                 try:
                     self.manager.reap()
+                    self._prune_tokens()
                 except Exception as exc:  # noqa: BLE001
                     self.log(f"reaper error: {exc}")
                 self._stop.wait(5.0)

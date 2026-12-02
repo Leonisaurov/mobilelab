@@ -214,6 +214,46 @@ class DaemonTests(unittest.TestCase):
         self.assertFalse(body["operations"]["rotate"]["supported"])
         self.call("DELETE", f"/v1/sessions/{sid}")
 
+    def test_session_token_is_scoped_to_its_session(self):
+        a = self.start_session()
+        b = self.start_session()
+        # the control token sees both
+        status, body = self.call("GET", "/v1/sessions")
+        ids = [s["id"] for s in body["sessions"]]
+        self.assertIn(a, ids)
+        self.assertIn(b, ids)
+        # a session token sees only its own and cannot touch the other
+        token_a = self.daemon.session_tokens[a]
+        status, body = self.call("GET", "/v1/sessions", token=token_a)
+        self.assertEqual(status, 200)
+        self.assertEqual([s["id"] for s in body["sessions"]], [a])
+        status, body = self.call("GET", f"/v1/sessions/{b}", token=token_a)
+        self.assertEqual(status, 403, body)
+        status, body = self.call("POST", f"/v1/sessions/{b}/ops",
+                                 {"op": "tap", "args": {"x": 1, "y": 2}}, token=token_a)
+        self.assertEqual(status, 403, body)
+        # a session token cannot create sessions
+        status, body = self.call("POST", "/v1/sessions",
+                                 {"platform": "fake", "ttl": "60"}, token=token_a)
+        self.assertEqual(status, 403, body)
+        self.call("DELETE", f"/v1/sessions/{a}")
+        self.call("DELETE", f"/v1/sessions/{b}")
+
+    def test_session_token_dies_with_the_session(self):
+        sid = self.start_session()
+        token = self.daemon.session_tokens[sid]
+        status, _ = self.call("GET", f"/v1/sessions/{sid}", token=token)
+        self.assertEqual(status, 200)
+        self.call("DELETE", f"/v1/sessions/{sid}")
+        status, body = self.call("GET", f"/v1/sessions/{sid}", token=token)
+        self.assertEqual(status, 401, body)
+
+    def test_creating_a_session_returns_its_token(self):
+        status, body = self.call("POST", "/v1/sessions", {"platform": "fake", "ttl": "60"})
+        self.assertIn("session_token", body)
+        self.assertGreaterEqual(len(body["session_token"]), 20)
+        self.call("DELETE", f"/v1/sessions/{body['session']['id']}")
+
     def test_unknown_route_404(self):
         status, body = self.call("GET", "/v1/nope")
         self.assertEqual(status, 404)

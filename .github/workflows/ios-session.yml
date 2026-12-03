@@ -52,6 +52,10 @@ on:
         description: Record the session to MP4 from the start
         type: boolean
         default: false
+      capture_helper:
+        description: Stream the Simulator window through the ScreenCaptureKit helper (~28fps vs 2.6)
+        type: boolean
+        default: false
       serve_sim_version:
         description: Pinned serve-sim version
         type: string
@@ -241,6 +245,7 @@ jobs:
           RUN_E2E: ${{ inputs.e2e && '1' || '0' }}
           PUBLISH_CONNECTION: ${{ inputs.publish_connection && '1' || '0' }}
           RUN_RECORDING: ${{ inputs.record && '1' || '0' }}
+          MOBILELAB_CAPTURE_HELPER: ${{ inputs.capture_helper && '1' || '0' }}
           APP_PATH: ${{ steps.app.outputs.app_path || steps.demo.outputs.app_path }}
           APP_BUNDLE_ID: ${{ inputs.app_bundle_id || steps.demo.outputs.bundle_id }}
           MOBILELAB_TOKEN: ${{ secrets.mobilelab_tunnel_token || '' }}

@@ -286,6 +286,63 @@ def wait_ready(http: HttpClient, sid: str, timeout: float = 600) -> Dict[str, An
     raise Failure(f"session not ready after {timeout}s: {last.get('status')}")
 
 
+def count_avcc_frames(server: str, token: str, sid: str, seconds: float = 6.0):
+    """Count H.264 frames in /stream.avcc: 4-byte length (tag + payload), then a tag.
+
+    Tags 2 and 3 are keyframe and delta. This is the path the capture helper feeds, so
+    counting here is the only way to know the daemon relays it and not just serve-sim.
+    """
+    import http.client
+    import socket
+    import urllib.parse
+    parsed = urllib.parse.urlparse(server)
+    if parsed.scheme == "https":
+        conn = http.client.HTTPSConnection(parsed.hostname or "127.0.0.1", parsed.port, timeout=5)
+    else:
+        conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port, timeout=5)
+    frames, total, status, tags = 0, 0, 0, {}
+    buffer = bytearray()
+    deadline = time.time() + seconds
+    try:
+        conn.request("GET", f"/v1/sessions/{sid}/stream.avcc",
+                     headers={"Authorization": f"Bearer {token}"})
+        resp = conn.getresponse()
+        status = resp.status
+        if status != 200:
+            return 0, 0, status, tags
+        # read1() returns whatever is available instead of blocking for 64 KB, and it
+        # still goes through http.client, so chunked framing stays intact.
+        read = getattr(resp, "read1", None) or resp.read
+        raw_sock = getattr(getattr(resp.fp, "raw", None), "_sock", None)
+        if raw_sock is not None:
+            raw_sock.settimeout(2)
+        while time.time() < deadline:
+            chunk = read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            buffer.extend(chunk)
+            while len(buffer) >= 4:
+                length = int.from_bytes(buffer[:4], "big")
+                if length <= 0 or len(buffer) < 4 + length:
+                    break
+                tag = buffer[4]
+                del buffer[:4 + length]
+                tags[str(tag)] = tags.get(str(tag), 0) + 1
+                if tag in (2, 3):
+                    frames += 1
+    except (socket.timeout, TimeoutError):
+        pass
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return frames, total, status, tags
+
+
 def count_stream_frames(server: str, token: str, sid: str, seconds: float = 6.0):
     """Read the MJPEG relay for `seconds` and count JPEG frames in it."""
     import http.client
@@ -611,6 +668,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         if frames == 0 or not probe.get("frames"):
             report.fail("stream_verified", "the live stream carried no frames",
                         {"client_frames": frames, "backend_probe": probe})
+
+        # 7b) the H.264 path. This is the one the capture helper feeds when enabled,
+        # so counting it is the difference between "the helper runs" and "the daemon
+        # serves the helper's frames".
+        t = time.time()
+        aframes, abytes, astatus, atags = count_avcc_frames(
+            args.server, args.token, sid, seconds=6)
+        if astatus in (404, 501):
+            report.ok("stream_avcc", {"http_status": astatus,
+                                      "note": "not offered on this platform"})
+        else:
+            report.ok("stream_avcc", {"frames": aframes, "bytes": abytes,
+                                      "http_status": astatus, "tags": atags},
+                      round(time.time() - t, 2))
+            if astatus != 200 or aframes == 0:
+                report.fail("stream_avcc_frames",
+                            "the H.264 stream carried no frames",
+                            {"frames": aframes, "http_status": astatus, "tags": atags})
 
         session = client.session()
         report.ok("artifacts", {"files": session.get("artifacts"),

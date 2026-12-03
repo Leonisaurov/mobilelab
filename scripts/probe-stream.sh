@@ -317,6 +317,13 @@ sckstream() {
   open -ga Simulator >/dev/null 2>&1 || true
   for _ in $(seq 1 20); do pgrep -x Simulator >/dev/null && break; sleep 1; done
 
+  # A previous step may have left the window at Physical Size (1:1), which is larger
+  # than the virtual display and produces a stream that never delivers a frame. Ask
+  # for Fit Screen first; the helper also clamps, this is belt and braces.
+  osascript -e 'tell application "Simulator" to activate' >>"$SUM" 2>&1 || true
+  osascript -e 'tell application "System Events" to keystroke "3" using command down' >>"$SUM" 2>&1 || true
+  sleep 2
+
   nohup "$OUT/sck/sck-stream" --port 3210 --fps 30 >"$OUT/sck/stream.log" 2>&1 &
   local pid=$!
   local healthy=no

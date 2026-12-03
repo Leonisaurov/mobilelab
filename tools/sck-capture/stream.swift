@@ -237,14 +237,29 @@ final class Capture: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         let width = Int(window.frame.width) * 2
         let height = Int(window.frame.height) * 2
-        sink.noteSize(width, height)
-        guard let encoder = Encoder(width: width, height: height, fps: targetFPS,
+
+        // Capturing a window larger than the display yields a stream that starts and
+        // never delivers a frame (measured: a 1:1 window at 2736x5584 gave frames=0
+        // for 30 s). Clamp to the display and say so.
+        let screen = NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080)
+        let backing = NSScreen.main?.backingScaleFactor ?? 2
+        let maxW = Int(screen.width * backing)
+        let maxH = Int(screen.height * backing)
+        var outW = width, outH = height
+        if width > maxW || height > maxH {
+            let scale = min(Double(maxW) / Double(width), Double(maxH) / Double(height))
+            outW = Int(Double(width) * scale)
+            outH = Int(Double(height) * scale)
+            print("SCK_EVENT window \(width)x\(height) exceeds display \(maxW)x\(maxH); capturing \(outW)x\(outH)")
+        }
+        sink.noteSize(outW, outH)
+        guard let encoder = Encoder(width: outW, height: outH, fps: targetFPS,
                                     bitsPerSecond: Int(bitrateMbps * 1_000_000)) else { exit(2) }
         self.encoder = encoder
 
         let config = SCStreamConfiguration()
-        config.width = width
-        config.height = height
+        config.width = outW
+        config.height = outH
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.showsCursor = false

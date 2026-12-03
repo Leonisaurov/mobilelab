@@ -143,6 +143,48 @@ def first_ref(node: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+INTERACTIVE_ROLES = {"button", "link", "cell", "tab", "icon", "menuitem", "checkbox"}
+
+
+def ref_candidates(node: Any, limit: int = 5) -> List[Dict[str, Any]]:
+    """Labeled nodes carrying a serve-sim ref, interactive ones first.
+
+    Tapping whichever labeled node happens to come first proves nothing: a static
+    title has a ref too, and tapping it changes no pixels. Give the caller a few
+    candidates so it can demonstrate a semantic tap on something that responds.
+    """
+    found: List[Any] = []
+
+    def walk(n: Any) -> None:
+        if isinstance(n, dict):
+            ref = n.get("ref") or n.get("element_ref")
+            label = n.get("label") or n.get("title")
+            if ref and label:
+                interactive = bool(n.get("clickable")) or \
+                    str(n.get("role") or "").lower() in INTERACTIVE_ROLES
+                found.append((0 if interactive else 1, n))
+            for value in n.values():
+                if isinstance(value, (dict, list)):
+                    walk(value)
+        elif isinstance(n, list):
+            for item in n:
+                walk(item)
+
+    walk(node)
+    found.sort(key=lambda pair: pair[0])
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for _rank, item in found:
+        ref = item.get("ref") or item.get("element_ref")
+        if ref in seen:
+            continue
+        seen.add(ref)
+        out.append(item)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def find_by_text(node: Any, needle: str) -> Optional[Dict[str, Any]]:
     if isinstance(node, dict):
         for key in ("text", "label", "value", "title", "content_desc"):
@@ -310,36 +352,47 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         # 1b) semantic interaction: tap an element ref and require a real change
         if args.platform == "ios":
-            # Refs are snapshots, not names: the tree captured before the pixel
-            # tap can describe a screen that no longer exists, and serve-sim
-            # answers "@e19 is stale". Take a fresh tree, and if a ref still goes
-            # stale between the two calls, take another one and retry once.
+            # Refs are snapshots, not names, and a label's first match is often a
+            # static title. Take a fresh tree, try up to five labeled refs, and
+            # require that at least one of them changes the screen.
             tree_ref = client.op("get_ui_tree")
-            candidate = first_ref(tree_ref)
-            if candidate:
-                before_texts = set(collect_text(tree_ref))
+            candidates = ref_candidates(tree_ref)
+            if candidates:
                 t = time.time()
-                try:
-                    client.op("tap", ref=candidate["ref"])
-                except MobileLabError as exc:
-                    if "stale" not in exc.message.lower():
-                        raise
-                    print("  note: ref went stale, taking a fresh snapshot", flush=True)
-                    tree_ref = client.op("get_ui_tree")
-                    candidate = first_ref(tree_ref)
-                    before_texts = set(collect_text(tree_ref))
-                    client.op("tap", ref=candidate["ref"])
-                time.sleep(2.5)
-                tree_after = client.op("get_ui_tree")
-                after_texts = set(collect_text(tree_after))
-                moved = after_texts != before_texts
-                report.ok("tap_by_ref", {"ref": candidate["ref"],
-                                         "label": candidate.get("label") or candidate.get("title"),
+                before_texts = set(collect_text(tree_ref))
+                after_texts = before_texts
+                used: Optional[Dict[str, Any]] = None
+                stale_retries = 0
+                for candidate in candidates:
+                    try:
+                        client.op("tap", ref=candidate["ref"])
+                    except MobileLabError as exc:
+                        if "stale" not in exc.message.lower() or stale_retries >= 1:
+                            raise
+                        stale_retries += 1
+                        print("  note: ref went stale, taking a fresh snapshot", flush=True)
+                        time.sleep(1.0)
+                        tree_ref = client.op("get_ui_tree")
+                        before_texts = set(collect_text(tree_ref))
+                        continue
+                    time.sleep(2.0)
+                    tree_after = client.op("get_ui_tree")
+                    after_texts = set(collect_text(tree_after))
+                    if after_texts != before_texts:
+                        used = candidate
+                        break
+                    before_texts = after_texts
+                moved = used is not None
+                chosen = used or candidates[0]
+                report.ok("tap_by_ref", {"ref": chosen["ref"],
+                                         "label": chosen.get("label") or chosen.get("title"),
                                          "tree_changed": moved,
+                                         "tried": len(candidates),
                                          "new_texts": sorted(after_texts - before_texts)[:5]},
                           round(time.time() - t, 2))
                 if not moved:
-                    report.fail("tap_by_ref_changed", "tapping the element changed nothing")
+                    report.fail("tap_by_ref_changed",
+                                f"none of the {len(candidates)} labeled refs changed the tree")
                 client.op("press_key", key="home")
                 time.sleep(1.5)
 

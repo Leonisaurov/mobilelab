@@ -52,6 +52,7 @@ final class Sink: @unchecked Sendable {
         connection = new
         descriptionSent = false
         lock.unlock()
+        print("SCK_EVENT client attached")
     }
 
     func detach(_ old: NWConnection) {
@@ -111,7 +112,7 @@ func envelope(tag: UInt8, payload: Data) -> Data {
 
 final class Encoder: @unchecked Sendable {
     private let session: VTCompressionSession
-    private var sentDescription = false
+    private var loggedDescription = false
 
     init?(width: Int, height: Int, fps: Double, bitsPerSecond: Int) {
         var session: VTCompressionSession?
@@ -184,6 +185,10 @@ final class Encoder: @unchecked Sendable {
 
     func handle(_ sampleBuffer: CMSampleBuffer) {
         guard let format = CMSampleBufferGetFormatDescription(sampleBuffer) else { return }
+        if !loggedDescription {
+            print("SCK_EVENT first encoded sample")
+            loggedDescription = true
+        }
         if sink.needsDescription(), let avcc = descriptionData(format) {
             sink.send(envelope(tag: 0, payload: avcc))
             sink.markDescriptionSent()
@@ -216,6 +221,7 @@ final class Encoder: @unchecked Sendable {
 
 final class Capture: NSObject, SCStreamOutput, @unchecked Sendable {
     private var encoder: Encoder?
+    private var framesSeen = 0
 
     func start() async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -255,6 +261,8 @@ final class Capture: NSObject, SCStreamOutput, @unchecked Sendable {
                 of type: SCStreamOutputType) {
         guard type == .screen, sampleBuffer.isValid,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        if framesSeen == 0 { print("SCK_EVENT first capture frame") }
+        framesSeen += 1
         encoder?.encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
     }
 }
@@ -311,6 +319,11 @@ final class Server: @unchecked Sendable {
 @main
 struct StreamMain {
     static func main() {
+        // Unbuffered: `print` to a redirected file is block-buffered, so a killed
+        // process leaves an empty log — which is exactly what happened the first time.
+        setvbuf(stdout, nil, _IONBF, 0)
+        print("SCK_EVENT starting (port \(port), fps \(Int(targetFPS)), \(bitrateMbps) Mbps)")
+
         // A CLI tool has no window-server connection and ScreenCaptureKit asserts
         // on that. An accessory NSApplication gives it one, no dock icon.
         let app = NSApplication.shared

@@ -252,6 +252,7 @@ IPY
 }
 
 sck() {
+  local U; U=$(udid)
   log "building the ScreenCaptureKit spike"
   bash tools/sck-capture/build.sh "$OUT/sck" >>"$SUM" 2>&1
   if [ ! -x "$OUT/sck/sck-spike" ]; then
@@ -260,11 +261,48 @@ sck() {
   fi
   open -ga Simulator >/dev/null 2>&1 || true
   for _ in $(seq 1 20); do pgrep -x Simulator >/dev/null && break; sleep 1; done
-  log "running the spike for 4s (capture + H.264 encode)"
-  $RWT 180 -- "$OUT/sck/sck-spike" 4 "$OUT/sck/spike.mp4" 2>&1 | tee -a "$SUM"
-  if [ -s "$OUT/sck/spike.mp4" ]; then
-    log "spike file: $(wc -c < "$OUT/sck/spike.mp4" | tr -d ' ') bytes"
-  fi
+
+  # 1) Motion. The first measurement was on a still screen, so 23.4 fps was the
+  #    cadence it chose, not a ceiling: rotate the device while capturing so the
+  #    encoder has to keep up with real change. serve-sim's CLI is the only host
+  #    way to rotate, and it needs a live helper (start one if the earlier step
+  #    left none).
+  ensure_server "$U" >/dev/null 2>&1 || true
+  (
+    for _ in $(seq 1 40); do
+      serve-sim rotate portrait -d "$U" >/dev/null 2>&1
+      sleep 0.25
+      serve-sim rotate portrait_upside_down -d "$U" >/dev/null 2>&1
+      sleep 0.25
+    done
+  ) &
+  local anim=$!
+  sleep 1
+  log "spike with motion (device rotating)"
+  # `bash -e` wraps this step: a low-fps or failed run must not abort before the
+  # second measurement and the window restore.
+  $RWT 180 -- "$OUT/sck/sck-spike" 5 "$OUT/sck/motion.mp4" 2>&1 | tee -a "$SUM" || true
+  kill "$anim" 2>/dev/null || true
+  wait "$anim" 2>/dev/null || true
+
+  # 2) Resolution. The window rendered at 299x681 points, so we captured 598x1362
+  #    against a 1206x2622 device. "Physical Size" (Cmd+1) asks for 1:1; whether
+  #    ScreenCaptureKit still sees the whole window is exactly what we want to know,
+  #    and UI scripting needs the Accessibility permission, so the attempt itself is
+  #    the answer either way.
+  log "asking System Events for Physical Size (Cmd+1)"
+  osascript -e 'tell application "System Events" to keystroke "1" using command down' \
+    >>"$SUM" 2>&1 || log "osascript refused (TCC or System Events unavailable)"
+  sleep 3
+  log "spike after Cmd+1 (the tool prints the window size it found)"
+  $RWT 180 -- "$OUT/sck/sck-spike" 4 "$OUT/sck/physical.mp4" 2>&1 | tee -a "$SUM" || true
+  # Restore "Fit Screen" whatever happened above, so the session is left usable.
+  osascript -e 'tell application "System Events" to keystroke "3" using command down' \
+    >>"$SUM" 2>&1 || true
+
+  for f in motion physical; do
+    [ -s "$OUT/sck/$f.mp4" ] && log "$f.mp4: $(wc -c < "$OUT/sck/$f.mp4" | tr -d ' ') bytes"
+  done
 }
 
 case "${1:-all}" in

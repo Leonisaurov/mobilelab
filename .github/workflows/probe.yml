@@ -51,6 +51,7 @@ jobs:
         env:
           SERVE_SIM_VERSION: ${{ inputs.serve_sim_version || '0.1.50-beta.189' }}
           SERVE_SIM_CODEC: mjpeg
+          RESET_DEVICE: "1"
           DEVICE_NAME: ${{ inputs.device_name }}
           RUNTIME_HINT: ${{ inputs.runtime_hint }}
         run: bash scripts/probe-stream.sh backend

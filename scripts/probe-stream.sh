@@ -206,6 +206,16 @@ backend() {
   fi
   if [ -n "$ss" ]; then export MOBILELAB_SERVE_SIM="$ss"; fi
   log "serve-sim: ${ss:-NOT FOUND} (PATH=$PATH)"
+  if [ "${RESET_DEVICE:-0}" = "1" ]; then
+    # Every probe since ~02:30 reuses the same simulator, and serve-sim has died in
+    # all of them; a wedged device is the last untested variable.
+    local U; U=$(udid)
+    if [ -n "$U" ]; then
+      log "erasing $U before measuring"
+      xcrun simctl shutdown "$U" >/dev/null 2>&1 || true
+      xcrun simctl erase "$U" >/dev/null 2>&1 || true
+    fi
+  fi
   log "measuring through IOSBackend.prepare()"
   $RWT 600 -- python3 scripts/measure_backend_stream.py "$OUT/backend" 6 \
     > "$OUT/stream-backend.json" 2>>"$SUM"

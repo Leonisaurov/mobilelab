@@ -112,6 +112,50 @@ a line-by-line parser took the bare `1001` inside `kvm.groups` as the payload
 (`'int' object has no attribute 'get'`) while the device was actually fine. The
 parser now reads the document; four tests pin the pretty-print case.
 
+### Another repository drives a device — reusable workflow, cross-repo
+
+Run [`47016497349`](https://github.com/Leonisaurov/mobilelab-reuse-test/actions/runs/47016497349)
+in **`Leonisaurov/mobilelab-reuse-test`**, whose entire workflow is:
+
+```yaml
+jobs:
+  session:
+    uses: Leonisaurov/mobilelab/.github/workflows/ios-session.yml@main
+    with: {mode: ci, e2e: true, demo_app: true, runner: macos-15-intel,
+           source_repository: Leonisaurov/mobilelab, source_ref: main}
+  verify:
+    needs: session
+    steps: [ assert needs.session.outputs.e2e_ok == "true" ]
+```
+
+```
+session / session: success        verify: success
+session_id=8c89b34c6539           e2e_ok=true
+```
+
+Nothing from MobileLab is vendored in that repository: the only reference is the
+`uses:` line, and the outputs (`session_id`, `session_url`, `e2e_ok`) cross the
+repository boundary. This is what caught `actions/checkout` cloning the *caller's*
+repository inside a reusable workflow.
+
+### Two runners: a client drives a device it does not own
+
+Run [`47016491616`](https://github.com/Leonisaurov/mobilelab/actions/runs/47016491616),
+`e2e-remote.yml`, session job on `macos-15-intel`, client job on `ubuntu-24.04`
+(no Xcode, no simulator, nothing installed but python and curl):
+
+```
+client: success   session: success
+remote API: https://mobilelab.dolci-vita.link
+unauthenticated status: 401      wrong-token status: 401
+{"ok": true, "checks": 14, "duration_seconds": 235.58}
+```
+
+The client booted drives nothing locally: it created the session, waited for
+readiness, captured a screenshot (3.1 s), walked the accessibility tree, tapped by
+pixel and by ref, typed, recorded, and stopped the session — all through the
+authenticated public surface, from a machine that has no Apple tooling.
+
 ## Verified end to end
 
 ### iOS — device, screen, tree, input, recording, auth

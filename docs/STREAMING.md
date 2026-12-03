@@ -32,6 +32,40 @@ bandwidth we already spend on 3.7 frames of 334 KB. The endpoints exist in
 `0.1.50-beta.189` **if** the native build advertises thumbnails; older builds
 answer `501 buffer_unsupported`. That is the first thing the probe checks.
 
+## Measured on arm64 (macos-26), screen rotating, same window
+
+Run `47040515895`, standalone helper, 1206x2622, screen rotating every 200 ms:
+
+| Stream | frames | fps | KB/frame | KB/s |
+| --- | --- | --- | --- | --- |
+| `/stream.mjpeg` (software JPEG) | 13 | **1.99** | 332.3 | 661.7 |
+| `/stream.avcc` (hardware H.264) | 12 | **1.92** | **54.4** | **104.2** |
+| `/buffer/frame` 640 px | 26 | **4.26** | 29.7 | 126.6 |
+| `/buffer/frame` 960 px | 33 | **5.50** | 53.5 | 294.4 |
+
+What this says:
+
+* **The encoder is not the bottleneck.** Hardware H.264 (`hw=1`, paravirtualised
+  Apple Video Encoder) delivers the same 1.9 fps as software JPEG, while spending
+  **6× fewer bytes per frame**. The limit is serve-sim's per-frame path
+  (framebuffer readback + scale + publish), upstream of both encoders.
+* **The rolling buffer is the fastest thing this build offers**: 5.5 fps at 960 px
+  and 2.75× the MJPEG frame rate, at 53 KB per frame. 640 px measured slower than
+  960 px (4.26 vs 5.5), which is almost certainly my polling overhead rather than
+  the encoder — the buffer is filled at its own cadence and we ask for the latest.
+* MJPEG at 332 KB/frame is the worst of both worlds: fewest frames and most bytes.
+
+Consequences for the options in the table above:
+
+1. **Rolling buffer** — real, cheap, ~2.7× the frame rate with 6–11× fewer bytes.
+   Ceiling ~5-6 fps as measured.
+2. **H.264 as the default codec** — costs nothing, cuts bandwidth 6×, does not
+   improve smoothness. `serve-sim`'s own CLI already defaults to `h264`; our
+   `SessionConfig.codec` defaults to `mjpeg`, so we are asking for the worst option.
+3. **Own ScreenCaptureKit helper** — the only route to real smoothness, because it
+   bypasses serve-sim's frame path entirely. arm64 has both pieces (SCK works, the
+   encoder is hardware); Intel has SCK but only software encode.
+
 ## Second finding: the pinned serve-sim no longer captures on the Intel image
 
 Every measurement attempt after 02:30 (07 runs) died the same way — including

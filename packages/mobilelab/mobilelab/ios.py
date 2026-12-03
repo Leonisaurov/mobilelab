@@ -104,6 +104,14 @@ def _udid_ok(value: str) -> bool:
     return bool(re.fullmatch(r"[0-9A-Fa-f-]{8,64}", value))
 
 
+def _pgrep(name: str) -> bool:
+    try:
+        proc = subprocess.run(["pgrep", "-x", name], capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
 def _ref_count(node: Any, seen: Optional[set] = None) -> int:
     """How many ref-bearing elements a serve-sim AX payload carries."""
     count = 0
@@ -496,17 +504,36 @@ class IOSBackend(Backend):
         # Simulator GUI process; a purely headless boot renders frames and takes
         # HID input but reports "Accessibility unavailable on this simulator".
         # serve-sim's own CI does exactly this (`open -ga Simulator`) after boot.
-        if os.environ.get("MOBILELAB_SIMULATOR_GUI", "1") != "0":
-            # Fire and forget: `open` can block for a minute on a cold runner and
-            # must never delay (or fail) the session. serve-sim is started right
-            # after; the AX retry loop waits for the bridge if it is still warming.
-            try:
-                subprocess.Popen(["open", "-ga", "Simulator"],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 start_new_session=True)
-                self.log("requested Simulator.app (background) for accessibility")
-            except OSError as exc:
-                self.log(f"could not request Simulator.app ({exc}); continuing")
+        self._ensure_simulator_gui()
+
+    def _ensure_simulator_gui(self, wait_seconds: float = 90.0) -> bool:
+        """Make sure Simulator.app is running: serve-sim's AX bridge needs it.
+
+        `open -ga` is not enough on its own — on a cold runner it can return
+        without a window ever appearing, and then every AX call answers
+        "Accessibility unavailable on this simulator". Ask, then verify.
+        """
+        if os.environ.get("MOBILELAB_SIMULATOR_GUI", "1") == "0":
+            return False
+        if _pgrep("Simulator"):
+            self.log("Simulator.app already running; accessibility bridge can attach")
+            return True
+        try:
+            subprocess.Popen(["open", "-ga", "Simulator"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError as exc:  # noqa: BLE001
+            self.log(f"could not request Simulator.app ({exc}); continuing")
+            return False
+        deadline = time.time() + wait_seconds
+        while time.time() < deadline:
+            if _pgrep("Simulator"):
+                self.log("Simulator.app started; accessibility bridge can attach")
+                return True
+            time.sleep(2)
+        self.log(f"Simulator.app did not start within {int(wait_seconds)}s; "
+                 f"AX operations may be unavailable")
+        return False
 
     def _nudge_simulator(self) -> None:
         """Ask the Simulator window to come forward so its AX space repopulates.
@@ -661,7 +688,7 @@ class IOSBackend(Backend):
                 "via": "simctl", "seconds": round(time.time() - started, 2)}
 
     def get_ui_tree(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        attempts = int(params.get("attempts", 8))
+        attempts = int(params.get("attempts", 10))
         last: Optional[MobileLabError] = None
         for attempt in range(1, attempts + 1):
             try:
@@ -686,11 +713,11 @@ class IOSBackend(Backend):
                 # serve-sim answers 503 ax_unavailable while the bridge warms up
                 # (or when Simulator.app has not been opened yet).
                 if attempt < attempts:
-                    if attempt == 4:
+                    if attempt == 5:
                         self._nudge_simulator()
                     self.log(f"accessibility not ready (attempt {attempt}/{attempts}): "
                              f"{exc.message[:80]}; retrying")
-                    time.sleep(min(2 + attempt, 8))
+                    time.sleep(min(3 + 2 * attempt, 12))
         assert last is not None
         raise DeviceError(
             f"accessibility bridge unavailable after {attempts} attempts: {last.message}",

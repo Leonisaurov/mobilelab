@@ -226,7 +226,9 @@ backend() {
   ) &
   local anim=$!
   log "measuring through IOSBackend.prepare() (screen rotating)"
-  $RWT 600 -- python3 scripts/measure_backend_stream.py "$OUT/backend" 6 \
+  # MOBILELAB_CAPTURE_HELPER: the backend builds and starts the ScreenCaptureKit
+  # helper and serves /stream.avcc from it; the report gains via_backend_avcc.
+  MOBILELAB_CAPTURE_HELPER=1 $RWT 600 -- python3 scripts/measure_backend_stream.py "$OUT/backend" 6 \
     > "$OUT/stream-backend.json" 2>>"$SUM"
   kill "$anim" 2>/dev/null || true
   python3 - "$OUT" <<'IPY' | tee -a "$SUM"

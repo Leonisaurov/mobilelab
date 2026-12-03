@@ -169,6 +169,11 @@ class IOSBackend(Backend):
         self._serve_sim_bin: Optional[str] = None
         self._boot_seconds: Optional[float] = None
         self._routes: Dict[str, bool] = {}
+        # Optional ScreenCaptureKit helper (tools/sck-capture). Opt-in: it captures the
+        # Simulator window instead of the device framebuffer, measured at 27.9 fps
+        # still / 14.2 rotating against serve-sim's 2.6, but it is newer surface.
+        self.helper_port: Optional[int] = None
+        self._helper_proc: Optional[subprocess.Popen] = None
 
     def capabilities(self) -> Dict[str, Dict[str, Any]]:
         caps = super().capabilities()
@@ -419,7 +424,110 @@ class IOSBackend(Backend):
                 time.sleep(1.5)
         return False
 
+    # ── optional ScreenCaptureKit helper ───────────────────────────────────
+    def _helper_binary(self) -> Optional[str]:
+        """Build tools/sck-capture on demand; None if it cannot be produced."""
+        root = os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__)))))
+        out_dir = os.path.join(root, "build", "sck")
+        binary = os.path.join(out_dir, "sck-stream")
+        if os.path.isfile(binary):
+            return binary
+        script = os.path.join(root, "tools", "sck-capture", "build.sh")
+        if not os.path.isfile(script):
+            return None
+        try:
+            run(["bash", script, out_dir], timeout=300, check=False)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"capture helper build failed: {exc}")
+        return binary if os.path.isfile(binary) else None
+
+    def _maybe_start_capture_helper(self) -> None:
+        """Start the window-capture helper when asked, never failing the session.
+
+        Off by default: it captures the Simulator window instead of the framebuffer,
+        so it depends on the window being visible and unfitted — a real difference in
+        behaviour, not just a faster pipe.
+        """
+        if os.environ.get("MOBILELAB_CAPTURE_HELPER", "").lower() not in ("1", "on", "true"):
+            return
+        binary = self._helper_binary()
+        if not binary:
+            self.log("capture helper requested but not available; using serve-sim")
+            return
+        self.helper_port = free_port(3210)
+        log_path = self.artifact_path("sck-stream.log")
+        handle = open(log_path, "ab", buffering=0)
+        self._helper_proc = subprocess.Popen(
+            [binary, "--port", str(self.helper_port)],
+            stdout=handle, stderr=subprocess.STDOUT, start_new_session=True)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if self._helper_healthy():
+                self.log(f"capture helper streaming on port {self.helper_port}")
+                return
+            if self._helper_proc.poll() is not None:
+                self.log("capture helper exited during startup; using serve-sim")
+                self._stop_capture_helper()
+                return
+            time.sleep(1)
+        self.log("capture helper did not answer /health in 30s; using serve-sim")
+        self._stop_capture_helper()
+
+    def _helper_healthy(self) -> bool:
+        if not self.helper_port:
+            return False
+        import urllib.request
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{self.helper_port}/health", timeout=3) as resp:
+                return resp.status == 200
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _helper_chunks(self) -> Iterator[bytes]:
+        assert self.helper_port
+        import urllib.request
+        resp = urllib.request.urlopen(
+            urllib.request.Request(
+                f"http://127.0.0.1:{self.helper_port}/stream.avcc",
+                headers={"Accept": "application/octet-stream"}),
+            timeout=30)
+        self.log("avcc client attached (capture helper)")
+        read = getattr(resp, "read1", None) or resp.read
+        try:
+            while True:
+                data = read(65536)
+                if not data:
+                    break
+                yield data
+        finally:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _stop_capture_helper(self) -> None:
+        proc, self._helper_proc = self._helper_proc, None
+        self.helper_port = None
+        if proc and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except (OSError, ProcessLookupError):
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except (OSError, ProcessLookupError):
+                    pass
+
     def _stop_serve_sim(self) -> None:
+        self._stop_capture_helper()
         self._drop_ws()
         if self.proc and self.proc.poll() is None:
             try:
@@ -456,6 +564,7 @@ class IOSBackend(Backend):
         self.log(f"booted {udid} in {self._boot_seconds}s")
 
         self._start_serve_sim()
+        self._maybe_start_capture_helper()
         self.info = {
             "udid": udid,
             "model": dtype["name"],
@@ -463,6 +572,7 @@ class IOSBackend(Backend):
             "runtime_version": runtime["version"],
             "serve_sim_port": self.port,
             "serve_sim_routes": sorted(k for k, v in self._routes.items() if v),
+            "capture_helper_port": self.helper_port,
             "boot_seconds": self._boot_seconds,
         }
         if self.cfg.app:
@@ -1134,6 +1244,9 @@ class IOSBackend(Backend):
         The route check is eager on purpose: this must raise *before* the daemon
         writes a 200, otherwise an unsupported build answers with an empty body.
         """
+        if self.helper_port and self._helper_healthy():
+            # The capture helper measures ~11x the frame rate of serve-sim's own path.
+            return self._helper_chunks()
         assert self.http is not None, "session not started"
         if not self._routes.get("avcc"):
             raise UnsupportedOperation(

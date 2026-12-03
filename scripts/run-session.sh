@@ -31,7 +31,7 @@ RUNS_DIR="${RUNS_DIR:-$ROOT/runs}"
 mkdir -p "$RUNS_DIR"
 
 PORT="${MOBILELAB_PORT:-8787}"
-TOKEN="${MOBILELAB_TOKEN:-$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')}"
+TOKEN="${MOBILELAB_TOKEN:-$(python3 -c 'import secrets;print("ml_" + secrets.token_hex(16))')}"
 export MOBILELAB_TOKEN="$TOKEN"
 echo "::add-mask::$TOKEN"
 
@@ -73,7 +73,7 @@ PY
 trap cleanup EXIT
 
 echo "== starting daemon (mode=$MODE platform=$PLATFORM) =="
-DAEMON_ARGS=(daemon --port "$PORT" --root "$RUNS_DIR" --token "$TOKEN" --verbose)
+DAEMON_ARGS=(daemon --port "$PORT" --root "$RUNS_DIR" "--token=$TOKEN" --verbose)
 case "${RUN_TUNNEL:-1}" in
   0|no|none|false|"")
     : ;;

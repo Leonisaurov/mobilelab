@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import secrets
+
 import json
 import os
 import shutil
@@ -219,3 +221,12 @@ def split_csv(value: Optional[str]) -> List[str]:
     if not value:
         return []
     return [part.strip() for part in value.split(",") if part.strip()]
+
+def new_token(length: int = 32) -> str:
+    """A bearer token that is safe to pass as a command-line argument.
+
+    `token_urlsafe` draws from an alphabet that includes "-", so roughly one in
+    sixty-four tokens starts with a dash — and `--token -iBb...` makes argparse
+    answer "expected one argument" while the session simply never starts.
+    """
+    return "ml_" + secrets.token_hex(length // 2)

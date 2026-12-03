@@ -38,7 +38,7 @@ from .base import ALL_OPS, DAEMON_OPS, Backend, SessionConfig
 from .errors import (BadRequest, Conflict, Forbidden, MobileLabError, NotFound,
                      Unauthorized, UnsupportedOperation)
 from .ios import IOSBackend
-from .util import Log, parse_duration, tail_file, write_json_file
+from .util import new_token, Log, parse_duration, tail_file, write_json_file
 
 BACKENDS = {"ios": IOSBackend, "android": AndroidBackend}
 
@@ -590,7 +590,7 @@ class Daemon:
         self.bind = bind
         self.port = port
         #: Control token: may create/stop sessions. Treat as an admin credential.
-        self.token = token or secrets.token_urlsafe(32)
+        self.token = token or new_token()
         #: Per-session bearer tokens: full device control for exactly one session,
         #: minted when the session is created and revoked when it is torn down.
         self.session_tokens: Dict[str, str] = {}
@@ -615,7 +615,7 @@ class Daemon:
     # ── auth bookkeeping ────────────────────────────────────────────────────
     # ── token registry ──────────────────────────────────────────────────────
     def mint_session_token(self, session_id: str) -> str:
-        token = secrets.token_urlsafe(32)
+        token = new_token()
         with self._tokens_lock:
             self.session_tokens[session_id] = token
         return token

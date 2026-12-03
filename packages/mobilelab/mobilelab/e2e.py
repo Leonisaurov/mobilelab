@@ -105,6 +105,16 @@ def collect_text(node: Any, out: Optional[List[str]] = None) -> List[str]:
     return out
 
 
+def normalize_text(value: str) -> str:
+    """Letters and digits only, lowercased.
+
+    iOS autocorrect and predictive input rewrite what you type: `mobilelab e2e`
+    arrives as `Mobile lab e2e`. Comparing raw strings made a working keystroke
+    look like a failure, so compare what the screen *says*, not its spacing.
+    """
+    return "".join(ch for ch in value.lower() if ch.isalnum())
+
+
 def center_of(node: Dict[str, Any]) -> Optional[tuple]:
     """Best-effort centre of an accessibility node, across both tree shapes."""
     if not isinstance(node, dict):
@@ -492,19 +502,26 @@ def main(argv: Optional[List[str]] = None) -> int:
                 # lands: poll instead of reading once at a fixed 2 s, which is
                 # what made this check flap on a slow Intel simulator.
                 landed = False
+                match = None
+                seen = ""
                 tree2 = client.op("get_ui_tree")
                 # The simulator's accessibility snapshot can lag a text change by
                 # ~20 s (measured live: the field and the Echo label showed the
                 # text well after 12 s), so poll for 30 s before calling it a miss.
                 deadline = time.time() + 30
                 while time.time() < deadline:
-                    if typed.lower() in " ".join(collect_text(tree2)).lower():
-                        landed = True
+                    joined = " ".join(collect_text(tree2))
+                    if typed.lower() in joined.lower():
+                        landed, match = True, "exact"
+                        break
+                    if normalize_text(typed) in normalize_text(joined):
+                        landed, match, seen = True, "normalized", joined[:120]
                         break
                     time.sleep(1.5)
                     tree2 = client.op("get_ui_tree")
                 report.ok("type_text", {"text": typed, "focused_by": focused,
-                                        "visible_in_tree": landed,
+                                        "visible_in_tree": landed, "match": match,
+                                        "observed": seen,
                                         "visible_after_s": round(time.time() - t, 1)},
                           round(time.time() - t, 2))
                 if not landed:

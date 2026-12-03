@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "packages", "mobilelab"))
 
-from mobilelab.e2e import center_of, find_field, ref_candidates  # noqa: E402
+from mobilelab.e2e import center_of, find_field, normalize_text, ref_candidates  # noqa: E402
 
 TREE = {
     "role": "window",
@@ -56,6 +56,17 @@ APP_TREE = {
         {"role": "button", "label": "Increment", "ref": "@e3"},
     ],
 }
+
+
+class NormalizeTextTests(unittest.TestCase):
+    def test_autocorrect_spacing_does_not_break_the_match(self):
+        self.assertEqual(normalize_text("Mobile lab e2e"), normalize_text("mobilelab e2e"))
+
+    def test_it_keeps_digits(self):
+        self.assertEqual(normalize_text("Count: 12"), "count12")
+
+    def test_different_text_still_differs(self):
+        self.assertNotEqual(normalize_text("Mobile lab"), normalize_text("something else"))
 
 
 class CenterOfTests(unittest.TestCase):

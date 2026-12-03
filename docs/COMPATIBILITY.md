@@ -86,5 +86,11 @@ Expected same executor as SimNative.FrameCapture.
 `SIGILL` is Swift's `fatalError`, i.e. a race inside the helper, not a crash of
 ours. Sessions with `iPhone 17` / iOS 26.2 on the same runner image have streamed
 for 20+ minutes without it, so it looks runtime/device-dependent rather than
-universal. Not worked around yet; recorded here so it is not mistaken for a bug in
-the relay.
+universal. Not worked around yet; recorded here so it is not mistaken for a bug in the relay.
+
+Update after seven further probes: it reproduces with `--codec h264`, with
+Simulator.app running, with a different device/runtime, after `simctl erase`, and
+through `IOSBackend.prepare()` itself — while the same image streamed normally at
+23:5x the previous evening. `0.1.50-beta.189` is the newest published beta. Treat
+iOS sessions on `macos-15-intel` as broken until the image or serve-sim changes, and
+prefer `macos-26`.

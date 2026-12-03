@@ -32,6 +32,29 @@ bandwidth we already spend on 3.7 frames of 334 KB. The endpoints exist in
 `0.1.50-beta.189` **if** the native build advertises thumbnails; older builds
 answer `501 buffer_unsupported`. That is the first thing the probe checks.
 
+## Second finding: the pinned serve-sim no longer captures on the Intel image
+
+Every measurement attempt after 02:30 (07 runs) died the same way — including
+`IOSBackend.prepare()`, i.e. the product's own path:
+
+```
+[capture] Framebuffer: 1206x2622 (direct IOSurface, zero-copy)
+[capture] Frame callbacks registered (event-driven) + 5fps idle floor
+SimNative/FrameCapture.swift:264: Fatal error: Incorrect actor executor assumption;
+Expected same executor as SimNative.FrameCapture.
+```
+
+Ruled out as causes: the Simulator GUI (opening it changed nothing), the codec
+(`mjpeg` and `h264` both crash), the device and runtime (iPhone 17 Pro/iOS 26.1 and
+iPhone 17/iOS 26.2 both crash), and a wedged simulator (an `erase` beforehand
+changed nothing). `0.1.50-beta.189` is still the newest published version.
+
+Note the timeline: a real session streamed for twenty minutes at 23:5x on the same
+image (run `47013434401`), and the crashes start at 02:30. The likely explanation is
+a runner image update overnight; that is a hypothesis, not something verified here.
+Either way, today's state is: **the iOS capture path does not work on
+`macos-15-intel`**, and that matters more than the frame rate.
+
 ## First probe results (macos-15-intel, run 47020409663)
 
 | Check | Result | Consequence |

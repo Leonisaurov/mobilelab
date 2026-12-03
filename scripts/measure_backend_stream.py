@@ -47,7 +47,9 @@ def main() -> int:
     report: dict = {"steps": []}
     try:
         backend.prepare()
-        base = backend.http.base_url
+        # backend.http is the helper's origin; backend.base is its path prefix
+        # ("/helper/<udid>"). Using only the origin answered 404 for every stream.
+        base = backend.http.base_url.rstrip("/") + backend.base
         report["device"] = backend.device_id
         report["port"] = backend.port
         report["routes"] = sorted(k for k, v in backend._routes.items() if v)

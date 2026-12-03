@@ -121,6 +121,8 @@ ensure_server() {
   # ourselves rather than skipping the measurement.
   log "no serve-sim on :3200; starting one"
   local ver="${SERVE_SIM_VERSION:-0.1.50-beta.189}"
+  open -ga Simulator >/dev/null 2>&1 || true
+  for _ in $(seq 1 30); do pgrep -x Simulator >/dev/null && break; sleep 1; done
   command -v serve-sim >/dev/null || npm i -g "serve-sim@$ver" >>"$SUM" 2>&1
   nohup serve-sim -p 3200 --codec mjpeg "$U" > "$OUT/serve-sim-stream.log" 2>&1 &
   echo $! > "$OUT/serve-sim-stream.pid"

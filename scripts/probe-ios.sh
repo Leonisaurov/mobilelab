@@ -102,6 +102,11 @@ servesim)
   npm i -g "serve-sim@$SS_VER" >>"$SUM" 2>&1
   log "npm install serve-sim rc=$? in $(( $(date +%s) - T0 ))s"
   command -v serve-sim && serve-sim --version 2>&1 | tail -2
+  # Simulator.app must be up: without a display attachment, serve-sim's capture
+  # dies with "Incorrect actor executor assumption" within seconds.
+  open -ga Simulator >/dev/null 2>&1 || true
+  for _ in $(seq 1 30); do pgrep -x Simulator >/dev/null && break; sleep 1; done
+  log "Simulator.app: $(pgrep -x Simulator >/dev/null && echo running || echo absent)"
   log "starting preview server (codec=mjpeg) on :3200"
   nohup serve-sim -p 3200 --codec mjpeg "$U" > "$OUT/serve-sim.log" 2>&1 &
   echo $! > "$OUT/serve-sim.pid"

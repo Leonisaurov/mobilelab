@@ -341,6 +341,16 @@ sckstream() {
   curl -s -m 5 http://127.0.0.1:3210/health | tee -a "$SUM"; echo
 
   if [ "$healthy" = "yes" ]; then
+    # The server answers as soon as it listens; the capture may still be looking for
+    # the window. Wait for the first encoded frame so the window we measure is real.
+    for _ in $(seq 1 60); do
+      frames=$(curl -s -m 2 http://127.0.0.1:3210/health 2>/dev/null | sed -n 's/.*"frames":\([0-9]*\).*/\1/p')
+      if [ -n "$frames" ] && [ "$frames" -gt 0 ]; then
+        log "helper has $frames frames encoded"
+        break
+      fi
+      sleep 1
+    done
     log "measuring the helper's /stream.avcc (screen still)"
     $RWT 60 -- python3 scripts/measure_stream_window.py avcc \
       http://127.0.0.1:3210/stream.avcc 4 | tee -a "$SUM" || true

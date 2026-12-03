@@ -242,15 +242,32 @@ final class Capture: NSObject, SCStreamOutput, @unchecked Sendable {
     var emitted: Int { encoder?.emitted ?? 0 }
 
     func start() async throws {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        let candidates = content.windows.filter {
-            ($0.owningApplication?.applicationName ?? "").contains(appName)
-                && $0.frame.width > 200 && $0.frame.height > 200
+        // The window is not necessarily there the first time we look — a freshly
+        // relaunched Simulator registers late, and one shot found 8 desktop windows
+        // and no Simulator. Poll for up to 60 s instead of giving up.
+        var window: SCWindow?
+        var scanned = 0
+        for attempt in 1...60 {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            scanned = content.windows.count
+            let candidates = content.windows.filter {
+                ($0.owningApplication?.applicationName ?? "").contains(appName)
+                    && $0.frame.width > 200 && $0.frame.height > 200
+            }
+            if let best = candidates.max(by: {
+                $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height
+            }) {
+                window = best
+                print("SCK_EVENT window found on attempt \(attempt) among \(scanned)")
+                break
+            }
+            if attempt % 10 == 0 {
+                print("SCK_EVENT still no \(appName) window (saw \(scanned))")
+            }
+            try await Task.sleep(nanoseconds: 1_000_000_000)
         }
-        guard let window = candidates.max(by: {
-            $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height
-        }) else {
-            FileHandle.standardError.write("no \(appName) window among \(content.windows.count)\n".data(using: .utf8)!)
+        guard let window else {
+            FileHandle.standardError.write("no \(appName) window after 60 s (saw \(scanned))\n".data(using: .utf8)!)
             exit(3)
         }
         let width = Int(window.frame.width) * 2

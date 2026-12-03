@@ -44,6 +44,16 @@ class HelperOptInTests(unittest.TestCase):
                 be._maybe_start_capture_helper()      # must not raise
         self.assertIsNone(be.helper_port)
 
+    def test_a_failure_inside_the_startup_never_escapes(self):
+        # This actually happened: a missing artifact directory raised inside prepare()
+        # and killed a measurement after serve-sim was already healthy.
+        be = backend()
+        with mock.patch.dict(os.environ, {"MOBILELAB_CAPTURE_HELPER": "1"}):
+            with mock.patch.object(IOSBackend, "_start_capture_helper",
+                                   side_effect=OSError("boom")):
+                be._maybe_start_capture_helper()      # must not raise
+        self.assertIsNone(be.helper_port)
+
 
 class SourceSelectionTests(unittest.TestCase):
     def test_a_healthy_helper_is_preferred(self):

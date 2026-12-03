@@ -451,12 +451,23 @@ class IOSBackend(Backend):
         """
         if os.environ.get("MOBILELAB_CAPTURE_HELPER", "").lower() not in ("1", "on", "true"):
             return
+        try:
+            self._start_capture_helper()
+        except Exception as exc:  # noqa: BLE001
+            # Optional surface: never let it break a session. (It did once: the
+            # artifact directory did not exist yet when opening the helper's log, and
+            # the exception killed prepare() after serve-sim was already healthy.)
+            self.log(f"capture helper not started: {type(exc).__name__}: {exc}")
+            self._stop_capture_helper()
+
+    def _start_capture_helper(self) -> None:
         binary = self._helper_binary()
         if not binary:
             self.log("capture helper requested but not available; using serve-sim")
             return
         self.helper_port = free_port(3210)
         log_path = self.artifact_path("sck-stream.log")
+        os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
         handle = open(log_path, "ab", buffering=0)
         self._helper_proc = subprocess.Popen(
             [binary, "--port", str(self.helper_port)],

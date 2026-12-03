@@ -164,13 +164,29 @@ class IOSBackend(Backend):
     def _simctl(self, *args: str, timeout: float = 180.0, check: bool = True):
         return run(["xcrun", "simctl", *args], timeout=timeout, check=check)
 
-    def _json(self, *args: str, timeout: float = 180.0) -> Any:
+    def _json(self, *args: str, timeout: float = 420.0) -> Any:
         out = self._simctl(*args, "-j", timeout=timeout).stdout
         text = out.decode("utf-8", "replace") if isinstance(out, bytes) else out
         return json.loads(text)
 
+    def _listing(self, *args: str, timeout: float = 420.0) -> Any:
+        """`simctl list`, tolerant of a cold CoreSimulator.
+
+        The first simctl call on a fresh macOS VM starts CoreSimulator and has
+        been measured at 2-4 minutes; one run died on `list runtimes` after 180 s
+        while the device was perfectly fine. Retry once instead of failing a
+        session because the tooling was still waking up.
+        """
+        try:
+            return self._json(*args, timeout=timeout)
+        except MobileLabError as exc:
+            if "timed out" not in str(exc).lower():
+                raise
+            self.log(f"simctl {' '.join(args)} timed out; retrying once (cold CoreSimulator)")
+            return self._json(*args, timeout=timeout)
+
     def runtimes(self) -> List[Dict[str, Any]]:
-        data = self._json("list", "runtimes")
+        data = self._listing("list", "runtimes")
         out = []
         for rt in data.get("runtimes", []):
             if not rt.get("identifier", "").startswith("com.apple.CoreSimulator.SimRuntime.iOS"):
@@ -192,12 +208,12 @@ class IOSBackend(Backend):
         return sorted(out, key=lambda r: [int(p) for p in re.findall(r"\d+", r["version"] or "0")])
 
     def device_types(self) -> List[Dict[str, Any]]:
-        data = self._json("list", "devicetypes")
+        data = self._listing("list", "devicetypes")
         return [{"id": d["identifier"], "name": d["name"]}
                 for d in data.get("devicetypes", [])]
 
     def devices(self) -> List[Dict[str, Any]]:
-        data = self._json("list", "devices")
+        data = self._listing("list", "devices")
         out = []
         for runtime, items in data.get("devices", {}).items():
             for dev in items:

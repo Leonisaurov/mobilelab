@@ -296,9 +296,12 @@ sck() {
   sleep 3
   log "spike after Cmd+1 (the tool prints the window size it found)"
   $RWT 180 -- "$OUT/sck/sck-spike" 4 "$OUT/sck/physical.mp4" 2>&1 | tee -a "$SUM" || true
-  # Restore "Fit Screen" whatever happened above, so the session is left usable.
-  osascript -e 'tell application "System Events" to keystroke "3" using command down' \
-    >>"$SUM" 2>&1 || true
+
+  # Leave the window fitted again: a 1:1 window does not fit the virtual display and
+  # silently breaks any ScreenCaptureKit capture that follows (measured: 0 frames).
+  killall Simulator >/dev/null 2>&1 || true
+  sleep 2
+  open -ga Simulator >/dev/null 2>&1 || true
 
   for f in motion physical; do
     [ -s "$OUT/sck/$f.mp4" ] && log "$f.mp4: $(wc -c < "$OUT/sck/$f.mp4" | tr -d ' ') bytes"
@@ -317,12 +320,15 @@ sckstream() {
   open -ga Simulator >/dev/null 2>&1 || true
   for _ in $(seq 1 20); do pgrep -x Simulator >/dev/null && break; sleep 1; done
 
-  # A previous step may have left the window at Physical Size (1:1), which is larger
-  # than the virtual display and produces a stream that never delivers a frame. Ask
-  # for Fit Screen first; the helper also clamps, this is belt and braces.
-  osascript -e 'tell application "Simulator" to activate' >>"$SUM" 2>&1 || true
-  osascript -e 'tell application "System Events" to keystroke "3" using command down' >>"$SUM" 2>&1 || true
+  # A previous Cmd+1 leaves the window at Physical Size (1368x2792 points), which
+  # does not fit the virtual display (1024x768 here) and makes ScreenCaptureKit
+  # deliver zero frames. Restarting Simulator restores the fitted window.
+  killall Simulator >/dev/null 2>&1 || true
   sleep 2
+  open -ga Simulator >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do pgrep -x Simulator >/dev/null && break; sleep 1; done
+  sleep 4
+  log "Simulator window reset to its default (fitted) size"
 
   nohup "$OUT/sck/sck-stream" --port 3210 --fps 30 >"$OUT/sck/stream.log" 2>&1 &
   local pid=$!

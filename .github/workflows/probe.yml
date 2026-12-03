@@ -11,9 +11,15 @@ on:
         description: serve-sim version to probe
         type: string
         default: 0.1.50-beta.189
+      target:
+        description: Which probe to run
+        type: choice
+        options: [both, ios, android]
+        default: both
 
 jobs:
   ios:
+    if: inputs.target != 'android'
     runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 45
     steps:
@@ -22,9 +28,6 @@ jobs:
       - run: bash scripts/probe-ios.sh boot
       - run: bash scripts/probe-ios.sh screenshot
       - run: bash scripts/probe-ios.sh servesim
-      - run: bash scripts/probe-ios.sh ax
-      - run: bash scripts/probe-ios.sh input
-      - run: bash scripts/probe-ios.sh record
       - name: Streaming capabilities (VideoToolbox, ScreenCaptureKit)
         if: always()
         env:
@@ -35,6 +38,9 @@ jobs:
         env:
           SERVE_SIM_VERSION: ${{ inputs.serve_sim_version || '0.1.50-beta.189' }}
         run: bash scripts/probe-stream.sh stream
+      - run: bash scripts/probe-ios.sh ax
+      - run: bash scripts/probe-ios.sh input
+      - run: bash scripts/probe-ios.sh record
       - name: Dump serve-sim log
         if: always()
         run: tail -100 probe-out/serve-sim.log 2>/dev/null || true
@@ -48,6 +54,7 @@ jobs:
           if-no-files-found: warn
 
   android:
+    if: inputs.target != 'ios'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

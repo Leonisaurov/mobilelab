@@ -32,11 +32,26 @@ bandwidth we already spend on 3.7 frames of 334 KB. The endpoints exist in
 `0.1.50-beta.189` **if** the native build advertises thumbnails; older builds
 answer `501 buffer_unsupported`. That is the first thing the probe checks.
 
+## First probe results (macos-15-intel, run 47020409663)
+
+| Check | Result | Consequence |
+| --- | --- | --- |
+| ScreenCaptureKit | `sck_displays=1 sck_windows=9`, `screencapture` produced a 533 KB PNG | **TCC is not a blocker**: a headless runner can capture the screen |
+| VideoToolbox encoders | `Apple H.264 (SW)`; `vt_hw_decode_h264=false` | On Intel VMs there is **no hardware encode**; H.264 costs CPU like JPEG |
+| GPU | `Apple Paravirtualized Graphics Device; 64 MB; Metal 2` | Explains the above |
+| serve-sim capture | `Frame callbacks registered (event-driven) + 5fps idle floor` | The 3.7 fps under motion is encode time, not a fixed timer |
+
+So on Intel the "hard" option would still encode in software. It is not dead — H.264
+spends far fewer bits per frame, and capturing the window with SCK avoids the
+simulator's own readback — but the win would be **bandwidth, not frame rate**,
+unless the encoder keeps up at 640–960 px. The arm64 runners (Apple Silicon VMs)
+are the ones to measure next: they may expose hardware encode.
+
 ## What option 3 needs, and why it may die early
 
 `ScreenCaptureKit` requires the Screen Recording permission (TCC). On a hosted
-runner nobody can click "Allow", so the question is whether `SCShareableContent`
-returns windows or throws. `VideoToolbox` needs an encoder: on a VM without a
+runner nobody can click "Allow" — measured: it works anyway (`sck_windows=9`), so
+this particular fear was unfounded. `VideoToolbox` needs an encoder: on a VM without a
 GPU it may fall back to software, which would keep the ceiling where it is but
 still allow inter-frame compression (much better than JPEG per frame). Both
 answers come from `scripts/probe-stream.sh caps`, which compiles two tiny Swift

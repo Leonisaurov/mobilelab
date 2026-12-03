@@ -114,10 +114,29 @@ measure_buffer() {
   log "BUFFER($size): $(cat "$OUT/stream-buffer-$size.json" 2>/dev/null | tr -d '\n' | head -c 300)"
 }
 
+ensure_server() {
+  local U="$1"
+  curl -sf -m 5 "$BASE/$U/health" >/dev/null && return 0
+  # The previous step's server can be gone by the time we get here; start one
+  # ourselves rather than skipping the measurement.
+  log "no serve-sim on :3200; starting one"
+  local ver="${SERVE_SIM_VERSION:-0.1.50-beta.189}"
+  command -v serve-sim >/dev/null || npm i -g "serve-sim@$ver" >>"$SUM" 2>&1
+  nohup serve-sim -p 3200 --codec mjpeg "$U" > "$OUT/serve-sim-stream.log" 2>&1 &
+  echo $! > "$OUT/serve-sim-stream.pid"
+  for i in $(seq 1 60); do
+    curl -sf -m 2 "$BASE/$U/health" >/dev/null 2>&1 && { log "server healthy after ${i}s"; return 0; }
+    sleep 1
+  done
+  log "server did not come up; log follows"
+  tail -20 "$OUT/serve-sim-stream.log" >>"$SUM"
+  return 1
+}
+
 stream() {
   local U; U=$(udid)
   [ -n "$U" ] || { log "no udid"; return 1; }
-  curl -sf -m 5 "$BASE/$U/health" >/dev/null || { log "serve-sim not healthy on :3200"; return 1; }
+  ensure_server "$U" || return 1
 
   # Rotate every 400 ms so a change-gated encoder cannot look idle.
   (

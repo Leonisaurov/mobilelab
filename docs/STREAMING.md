@@ -66,6 +66,28 @@ Consequences for the options in the table above:
    bypasses serve-sim's frame path entirely. arm64 has both pieces (SCK works, the
    encoder is hardware); Intel has SCK but only software encode.
 
+## Option 3, first step: a ScreenCaptureKit spike (not yet verified)
+
+Writing a streaming helper blind would be guessing, so the first commit is the
+smallest thing that can prove or kill the idea: `tools/sck-capture/spike.swift`
+captures the Simulator window for four seconds, encodes H.264 with
+`AVAssetWriter` (VideoToolbox underneath, hardware where the VM has it) and prints
+frames/second, bitrate and file size. `tools/sck-capture/build.sh` compiles it;
+`scripts/probe-stream.sh sck` builds and runs it on a runner.
+
+Decision rule, written before the run: **25 fps or more means the helper is worth
+building; below 15 fps and the capture path is not the problem we think it is.**
+
+What the helper would look like if the spike passes (contract already fixed by the
+client): loopback HTTP with `GET /stream.avcc` emitting serve-sim's envelope —
+`[len:u32 BE][tag:u8][payload]`, first chunk the avcC description, parameter sets
+repeated before every keyframe — so `daemon.relay_avcc` and the browser's
+WebCodecs path work unchanged. The daemon would prefer it when present and fall
+back to serve-sim otherwise.
+
+Status: source written, **never compiled** (no macOS here). The probe phase exists
+so the first runner contact is a build, not a claim.
+
 ## Second finding: the pinned serve-sim no longer captures on the Intel image
 
 Every measurement attempt after 02:30 (07 runs) died the same way — including

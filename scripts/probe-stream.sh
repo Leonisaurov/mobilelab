@@ -251,10 +251,27 @@ print("  routes:", data.get("routes"))
 IPY
 }
 
+sck() {
+  log "building the ScreenCaptureKit spike"
+  bash tools/sck-capture/build.sh "$OUT/sck" >>"$SUM" 2>&1
+  if [ ! -x "$OUT/sck/sck-spike" ]; then
+    log "spike did not build; see the log above"
+    return 1
+  fi
+  open -ga Simulator >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do pgrep -x Simulator >/dev/null && break; sleep 1; done
+  log "running the spike for 4s (capture + H.264 encode)"
+  $RWT 180 -- "$OUT/sck/sck-spike" 4 "$OUT/sck/spike.mp4" 2>&1 | tee -a "$SUM"
+  if [ -s "$OUT/sck/spike.mp4" ]; then
+    log "spike file: $(wc -c < "$OUT/sck/spike.mp4" | tr -d ' ') bytes"
+  fi
+}
+
 case "${1:-all}" in
   caps) caps ;;
+  sck) sck ;;
   backend) backend ;;
   stream) stream ;;
   all) caps; stream; backend ;;
-  *) echo "usage: probe-stream.sh [caps|stream|backend|all]" >&2; exit 2 ;;
+  *) echo "usage: probe-stream.sh [caps|stream|backend|sck|all]" >&2; exit 2 ;;
 esac

@@ -39,6 +39,11 @@ jobs:
       - run: bash scripts/probe-ios.sh boot
       - run: bash scripts/probe-ios.sh screenshot
       - run: bash scripts/probe-ios.sh servesim
+      - name: ScreenCaptureKit spike (capture + H.264 fps)
+        if: always()
+        env:
+          DEVICE_NAME: ${{ inputs.device_name }}
+        run: bash scripts/probe-stream.sh sck
       - name: Streaming capabilities (VideoToolbox, ScreenCaptureKit)
         if: always()
         env:

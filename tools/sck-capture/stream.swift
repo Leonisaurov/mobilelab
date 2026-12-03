@@ -256,19 +256,18 @@ final class Capture: NSObject, SCStreamOutput, @unchecked Sendable {
         let width = Int(window.frame.width) * 2
         let height = Int(window.frame.height) * 2
 
-        // Capturing a window larger than the display yields a stream that starts and
-        // never delivers a frame (measured: a 1:1 window at 2736x5584 gave frames=0
-        // for 30 s). Clamp to the display and say so.
-        let screen = NSScreen.main?.frame.size ?? CGSize(width: 1920, height: 1080)
-        let backing = NSScreen.main?.backingScaleFactor ?? 2
-        let maxW = Int(screen.width * backing)
-        let maxH = Int(screen.height * backing)
+        // NSScreen.main is not trustworthy here: in an accessory CLI app it reported
+        // 1024x768 while a fitted 681-point-tall window was capturing fine. So do not
+        // scale to it — just refuse absurd sizes and say what we are capturing.
+        // (A window at Physical Size does break capture, but that is fixed by leaving
+        // Simulator fitted, not by shrinking the request.)
+        let saneLimit = 4096
         var outW = width, outH = height
-        if width > maxW || height > maxH {
-            let scale = min(Double(maxW) / Double(width), Double(maxH) / Double(height))
+        if width > saneLimit || height > saneLimit {
+            let scale = min(Double(saneLimit) / Double(width), Double(saneLimit) / Double(height))
             outW = Int(Double(width) * scale)
             outH = Int(Double(height) * scale)
-            print("SCK_EVENT window \(width)x\(height) exceeds display \(maxW)x\(maxH); capturing \(outW)x\(outH)")
+            print("SCK_EVENT window \(width)x\(height) is implausible; capturing \(outW)x\(outH)")
         }
         sink.noteSize(outW, outH)
         guard let encoder = Encoder(width: outW, height: outH, fps: targetFPS,
@@ -287,7 +286,7 @@ final class Capture: NSObject, SCStreamOutput, @unchecked Sendable {
         let stream = SCStream(filter: filter, configuration: config, delegate: nil)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: .global(qos: .userInteractive))
         try await stream.startCapture()
-        print("streaming \(window.frame.width)x\(window.frame.height) -> \(width)x\(height) @ \(Int(targetFPS))fps")
+        print("SCK_EVENT streaming window \(Int(window.frame.width))x\(Int(window.frame.height)) -> \(outW)x\(outH) @ \(Int(targetFPS))fps")
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,

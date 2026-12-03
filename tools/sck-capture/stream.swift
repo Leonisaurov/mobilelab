@@ -351,7 +351,7 @@ final class Server: @unchecked Sendable {
 
 @main
 struct StreamMain {
-    static func main() {
+    static func main() async {
         // Unbuffered: `print` to a redirected file is block-buffered, so a killed
         // process leaves an empty log — which is exactly what happened the first time.
         setvbuf(stdout, nil, _IONBF, 0)
@@ -366,22 +366,16 @@ struct StreamMain {
         do {
             let server = try Server(port: port)
             server.run()
-            print("sck-stream on 127.0.0.1:\(port)")
+            print("SCK_EVENT listening on 127.0.0.1:\(port)")
         } catch {
             FileHandle.standardError.write("listener failed: \(error)\n".data(using: .utf8)!)
             exit(5)
         }
 
         let capture = Capture()
-        Task {
-            do { try await capture.start() } catch {
-                FileHandle.standardError.write("capture failed: \(error)\n".data(using: .utf8)!)
-                exit(4)
-            }
-        }
 
         // Periodic stats, so a log shows whether frames are flowing at all. A
-        // DispatchSourceTimer, not a RunLoop Timer: dispatchMain() runs no run loop.
+        // DispatchSourceTimer, not a RunLoop Timer: there is no run loop here.
         let statsTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         statsTimer.schedule(deadline: .now() + 5, repeating: 5)
         statsTimer.setEventHandler {
@@ -392,6 +386,20 @@ struct StreamMain {
         }
         statsTimer.resume()
 
-        dispatchMain()
+        // Await the capture on THIS task. An earlier version wrapped it in
+        // `Task { }` and ended main() with dispatchMain(): the task inherited the
+        // main actor, dispatchMain() owned it, and startCapture() never ran — the
+        // server answered /health while the capture produced zero frames.
+        do {
+            try await capture.start()
+        } catch {
+            FileHandle.standardError.write("capture failed: \(error)\n".data(using: .utf8)!)
+            exit(4)
+        }
+
+        // Stay alive without owning the main actor.
+        while true {
+            try? await Task.sleep(nanoseconds: 3_600 * 1_000_000_000)
+        }
     }
 }

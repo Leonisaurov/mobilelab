@@ -90,7 +90,8 @@ PY
 servesim)
   U=$(udid); [ -n "$U" ] || exit 1
   T0=$(date +%s)
-  npm i -g serve-sim@0.1.49 >>"$SUM" 2>&1
+  SS_VER="${SERVE_SIM_VERSION:-0.1.50-beta.189}"
+  npm i -g "serve-sim@$SS_VER" >>"$SUM" 2>&1
   log "npm install serve-sim rc=$? in $(( $(date +%s) - T0 ))s"
   command -v serve-sim && serve-sim --version 2>&1 | tail -2
   log "starting preview server (codec=mjpeg) on :3200"

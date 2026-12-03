@@ -1,0 +1,53 @@
+# Streaming: where the ceiling is, and what could move it
+
+Measured numbers live in `docs/PERFORMANCE.md`. This file records the options
+considered for a faster stream, what is verified, what is assumed, and which
+experiment would settle each one. Nothing here is implemented unless it says so.
+
+## The ceiling, in one paragraph
+
+A frame is a 1206×2622 JPEG of ~334 KB. serve-sim produces 3.4–3.7 fps whether
+the client asks for MJPEG or H.264, so the limit is the **capture/encode** step,
+not the wire format, the daemon or the tunnel. ~270 ms per frame is what
+software-encoding 3.1 megapixels costs. Changing codec moved bandwidth (2.8×
+less with H.264) and not smoothness.
+
+## Options
+
+| # | Idea | Expected win | Cost | Status |
+| --- | --- | --- | --- | --- |
+| 1 | **serve-sim rolling buffer**: small frames at 1–10 fps (`size` 640, `quality` 0.6) exposed at `/buffer/start` + `/buffer/frame` | 3–10 fps at ~640 px, ~25–35 KB/frame, latency one tick | hours; native, no new deps | measuring (`scripts/probe-stream.sh stream`) |
+| 2 | **H.264 bitrate cap** (`--max-bitrate`, `SERVE_SIM_MAX_BITRATE`) | no fps change; keeps a tunnel sane (default 6–30 Mbps) | minutes | implemented (H.264 path), cap not tuned |
+| 3 | **Own helper: ScreenCaptureKit + VideoToolbox** → WebSocket → WebCodecs | 30–60 fps if the VM has usable encode | 1–2 days; Swift compiled at session start | prerequisites being measured (`caps`) |
+| 4 | `simctl io recordVideo` chopped into segments | 60 fps capture, 2–5 s latency | a day, plus remuxing in the client | rejected for interactive use |
+| 5 | Smaller device (iPhone SE 750×1334) | ~4× fewer pixels → maybe 8–12 fps with the same JPEG | none, just a flag | not measured |
+| 6 | Android: `adb exec-out screenrecord --output-format=h264 -` | 60 fps H.264 on stdout, decoded by WebCodecs | a day; no new deps | not measured |
+
+## Why option 1 is attractive
+
+serve-sim's rolling buffer encodes *small* frames on a cadence you choose and
+hands back the latest one already encoded. If a 640 px frame costs ~25–35 KB and
+is produced 8–10 times a second, the stream becomes smooth at roughly the
+bandwidth we already spend on 3.7 frames of 334 KB. The endpoints exist in
+`0.1.50-beta.189` **if** the native build advertises thumbnails; older builds
+answer `501 buffer_unsupported`. That is the first thing the probe checks.
+
+## What option 3 needs, and why it may die early
+
+`ScreenCaptureKit` requires the Screen Recording permission (TCC). On a hosted
+runner nobody can click "Allow", so the question is whether `SCShareableContent`
+returns windows or throws. `VideoToolbox` needs an encoder: on a VM without a
+GPU it may fall back to software, which would keep the ceiling where it is but
+still allow inter-frame compression (much better than JPEG per frame). Both
+answers come from `scripts/probe-stream.sh caps`, which compiles two tiny Swift
+programs on the runner and prints the result.
+
+## Method notes
+
+* Count frames by parsing `Content-Length` in the MJPEG multipart stream. Scanning
+  for `\xff\xd8\xff` invents frames that never existed.
+* Animate deterministically with `rotate portrait` / `rotate portrait_upside_down`:
+  every rotation rewrites the framebuffer, so a still screen cannot make a
+  change-gated encoder look slow.
+* Report bytes **and** frames. A format that halves bytes and keeps fps has not
+  solved the problem this file is about.

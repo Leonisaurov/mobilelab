@@ -2,10 +2,19 @@ name: probe
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: macOS label
+        type: string
+        default: macos-26
+      serve_sim_version:
+        description: serve-sim version to probe
+        type: string
+        default: 0.1.50-beta.189
 
 jobs:
   ios:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -16,6 +25,16 @@ jobs:
       - run: bash scripts/probe-ios.sh ax
       - run: bash scripts/probe-ios.sh input
       - run: bash scripts/probe-ios.sh record
+      - name: Streaming capabilities (VideoToolbox, ScreenCaptureKit)
+        if: always()
+        env:
+          SERVE_SIM_VERSION: ${{ inputs.serve_sim_version || '0.1.50-beta.189' }}
+        run: bash scripts/probe-stream.sh caps
+      - name: Streaming throughput (MJPEG, AVCC, rolling buffer)
+        if: always()
+        env:
+          SERVE_SIM_VERSION: ${{ inputs.serve_sim_version || '0.1.50-beta.189' }}
+        run: bash scripts/probe-stream.sh stream
       - name: Dump serve-sim log
         if: always()
         run: tail -100 probe-out/serve-sim.log 2>/dev/null || true

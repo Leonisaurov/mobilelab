@@ -85,8 +85,27 @@ repeated before every keyframe — so `daemon.relay_avcc` and the browser's
 WebCodecs path work unchanged. The daemon would prefer it when present and fall
 back to serve-sim otherwise.
 
-Status: source written, **never compiled** (no macOS here). The probe phase exists
-so the first runner contact is a build, not a claim.
+Measured (run `47046406413`, `macos-26`, iPhone 17 window at 299x681 points):
+
+```
+SCK_WINDOW 299x681 -> 598x1362        (captured at 2x the window)
+SCK_RESULT frames=102 span=4.35s fps=23.4 bytes=113723 mbps=0.2
+```
+
+**23.4 fps against serve-sim's 1.9-3.5 fps** — 7-12x the frame rate, with H.264
+hardware encoding and 0.2 Mbps on a mostly-static screen. Two caveats, both real:
+
+* **Resolution is window pixels, not device pixels.** 598x1362 against the device's
+  1206x2622: about 50% scale, because the simulator window was displayed fitted to a
+  1080p virtual display. Sharpness needs the window at 1:1, which does not fit on
+  that display; whether ScreenCaptureKit renders the off-screen part of an oversized
+  window is untested.
+* The measurement was on a static screen, so 23.4 fps is the cadence it chose, not a
+  ceiling under motion. Motion may be higher; that is unmeasured.
+
+The first attempt at this spike also documented a prerequisite: a command-line tool
+dies with `Assertion failed: (did_initialize) ... CGS_REQUIRE_INIT` until it
+registers an accessory `NSApplication` to get a window-server connection.
 
 ## Second finding: the pinned serve-sim no longer captures on the Intel image
 

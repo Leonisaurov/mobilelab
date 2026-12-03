@@ -285,25 +285,13 @@ sck() {
   kill "$anim" 2>/dev/null || true
   wait "$anim" 2>/dev/null || true
 
-  # 2) Resolution. The window rendered at 299x681 points, so we captured 598x1362
-  #    against a 1206x2622 device. "Physical Size" (Cmd+1) asks for 1:1; whether
-  #    ScreenCaptureKit still sees the whole window is exactly what we want to know,
-  #    and UI scripting needs the Accessibility permission, so the attempt itself is
-  #    the answer either way.
-  log "asking System Events for Physical Size (Cmd+1)"
-  osascript -e 'tell application "System Events" to keystroke "1" using command down' \
-    >>"$SUM" 2>&1 || log "osascript refused (TCC or System Events unavailable)"
-  sleep 3
-  log "spike after Cmd+1 (the tool prints the window size it found)"
-  $RWT 180 -- "$OUT/sck/sck-spike" 4 "$OUT/sck/physical.mp4" 2>&1 | tee -a "$SUM" || true
+  # 2) Resolution is settled: Cmd+1 does switch to Physical Size (measured: 1368x2792
+  #    points), but that window does not fit the 1024x768 virtual display and
+  #    ScreenCaptureKit then delivers zero frames — even after a relaunch. So 1:1 is
+  #    not reachable here and experimenting with it only breaks later captures.
+  log "skipping the 1:1 experiment: a Physical Size window breaks capture on this image"
 
-  # Leave the window fitted again: a 1:1 window does not fit the virtual display and
-  # silently breaks any ScreenCaptureKit capture that follows (measured: 0 frames).
-  killall Simulator >/dev/null 2>&1 || true
-  sleep 2
-  open -ga Simulator >/dev/null 2>&1 || true
-
-  for f in motion physical; do
+  for f in motion; do
     [ -s "$OUT/sck/$f.mp4" ] && log "$f.mp4: $(wc -c < "$OUT/sck/$f.mp4" | tr -d ' ') bytes"
   done
 } 
@@ -317,18 +305,12 @@ sckstream() {
     log "sck-stream was not built"
     return 1
   fi
+  # Match the configuration that did capture (the file spike): Simulator already up,
+  # window at its default (fitted) size. Relaunching it here produced a window that
+  # ScreenCaptureKit could see but never delivered frames from.
   open -ga Simulator >/dev/null 2>&1 || true
   for _ in $(seq 1 20); do pgrep -x Simulator >/dev/null && break; sleep 1; done
-
-  # A previous Cmd+1 leaves the window at Physical Size (1368x2792 points), which
-  # does not fit the virtual display (1024x768 here) and makes ScreenCaptureKit
-  # deliver zero frames. Restarting Simulator restores the fitted window.
-  killall Simulator >/dev/null 2>&1 || true
-  sleep 2
-  open -ga Simulator >/dev/null 2>&1 || true
-  for _ in $(seq 1 20); do pgrep -x Simulator >/dev/null && break; sleep 1; done
-  sleep 4
-  log "Simulator window reset to its default (fitted) size"
+  sleep 3
 
   nohup "$OUT/sck/sck-stream" --port 3210 --fps 30 >"$OUT/sck/stream.log" 2>&1 &
   local pid=$!

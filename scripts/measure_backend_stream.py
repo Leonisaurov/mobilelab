@@ -33,10 +33,12 @@ def main() -> int:
     seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 6.0
     os.makedirs(artifacts, exist_ok=True)
 
+    # The probe passes simctl's identifier form ("26-2"); SessionConfig wants "26.2".
+    runtime = (os.environ.get("RUNTIME_HINT") or "").replace("-", ".") or None
     cfg = SessionConfig(
         platform="ios",
         device=os.environ.get("DEVICE_NAME") or None,
-        runtime=os.environ.get("RUNTIME_HINT") or None,
+        runtime=runtime,
         ttl=1800,
         codec=os.environ.get("SERVE_SIM_CODEC", "mjpeg"),
         max_fps=12,

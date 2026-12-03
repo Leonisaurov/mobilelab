@@ -125,7 +125,19 @@ ensure_server() {
   nohup serve-sim -p 3200 --codec mjpeg "$U" > "$OUT/serve-sim-stream.log" 2>&1 &
   echo $! > "$OUT/serve-sim-stream.pid"
   for i in $(seq 1 60); do
-    curl -sf -m 2 "$BASE/$U/health" >/dev/null 2>&1 && { log "server healthy after ${i}s"; return 0; }
+    if curl -sf -m 2 "$BASE/$U/health" >/dev/null 2>&1; then
+      log "server healthy after ${i}s"
+      # A capture crash (serve-sim 0.1.50-beta.189: "Incorrect actor executor
+      # assumption" in FrameCapture) kills it seconds later, so require stability.
+      sleep 5
+      if curl -sf -m 2 "$BASE/$U/health" >/dev/null 2>&1; then
+        return 0
+      fi
+      log "server died right after starting; see serve-sim-stream.log"
+      tail -6 "$OUT/serve-sim-stream.log" | tee -a "$SUM"
+      cp -f ~/Library/Logs/DiagnosticReports/serve-sim*.ips "$OUT/" 2>/dev/null || true
+      return 1
+    fi
     sleep 1
   done
   log "server did not come up; log follows"
@@ -151,6 +163,7 @@ stream() {
   sleep 1
 
   measure_mjpeg "$U" 6
+  curl -sf -m 3 "$BASE/$U/health" >/dev/null || { log "server died during MJPEG measurement"; tail -6 "$OUT/serve-sim-stream.log" | tee -a "$SUM"; return 1; }
   measure_avcc "$U" 6
   measure_buffer "$U" 640 10 6
   measure_buffer "$U" 960 10 6

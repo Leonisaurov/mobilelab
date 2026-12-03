@@ -47,6 +47,14 @@ for rt, devs in d.get("devices", {}).items():
     for x in devs:
         if x.get("isAvailable") and x["name"].startswith("iPhone"):
             cands.append((rt, x["name"], x["udid"]))
+import os
+want_name = os.environ.get("DEVICE_NAME", "").strip()
+want_rt = os.environ.get("RUNTIME_HINT", "").strip()
+def ok(rt, name):
+    if want_name and name != want_name: return False
+    if want_rt and want_rt not in rt: return False
+    return True
+cands = [c for c in cands if "26" in c[0] and ok(c[0], c[1])] or cands
 for rt, name, u in cands:
     if "26" in rt:
         print(f"pick {rt} {name} {u}")

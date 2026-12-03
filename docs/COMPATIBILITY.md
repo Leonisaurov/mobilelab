@@ -70,3 +70,21 @@ records what was available in that run.
 | iOS H.264 in the browser path | The relay uses serve-sim's MJPEG output so one widget serves both platforms; H.264 remains available by opening serve-sim's own viewer. On VMs without hardware H.264 encode, `--codec mjpeg` is the reliable choice anyway. |
 | Non-ASCII typing on Android | `input text` is ASCII-only; a guest IME (ADBKeyboard) would be a separate, unverified dependency. |
 | Two Android sessions per runner | The emulator binds `emulator-5554`; a second session would collide with the first. One session per job is enforced in practice by the port. |
+
+## serve-sim 0.1.50-beta.189 crashes on this Intel image (observed)
+
+On `macos-15-intel` with the `iPhone 17 Pro` / iOS 26.1 runtime, the helper died
+about nine seconds after `/health` answered, with:
+
+```
+[capture] Framebuffer: 1206x2622 (direct IOSurface, zero-copy)
+[capture] Frame callbacks registered (event-driven) + 5fps idle floor
+SimNative/FrameCapture.swift:264: Fatal error: Incorrect actor executor assumption;
+Expected same executor as SimNative.FrameCapture.
+```
+
+`SIGILL` is Swift's `fatalError`, i.e. a race inside the helper, not a crash of
+ours. Sessions with `iPhone 17` / iOS 26.2 on the same runner image have streamed
+for 20+ minutes without it, so it looks runtime/device-dependent rather than
+universal. Not worked around yet; recorded here so it is not mistaken for a bug in
+the relay.

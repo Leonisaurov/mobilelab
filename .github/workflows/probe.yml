@@ -16,6 +16,14 @@ on:
         type: choice
         options: [both, ios, android]
         default: both
+      device_name:
+        description: Prefer this simulator model (empty = first iPhone on iOS 26)
+        type: string
+        default: ""
+      runtime_hint:
+        description: Prefer this runtime substring (e.g. 26-2)
+        type: string
+        default: ""
 
 jobs:
   ios:
@@ -25,6 +33,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash scripts/probe-ios.sh inventory
+        env:
+          DEVICE_NAME: ${{ inputs.device_name }}
+          RUNTIME_HINT: ${{ inputs.runtime_hint }}
       - run: bash scripts/probe-ios.sh boot
       - run: bash scripts/probe-ios.sh screenshot
       - run: bash scripts/probe-ios.sh servesim
@@ -32,11 +43,15 @@ jobs:
         if: always()
         env:
           SERVE_SIM_VERSION: ${{ inputs.serve_sim_version || '0.1.50-beta.189' }}
+          DEVICE_NAME: ${{ inputs.device_name }}
+          RUNTIME_HINT: ${{ inputs.runtime_hint }}
         run: bash scripts/probe-stream.sh caps
       - name: Streaming throughput (MJPEG, AVCC, rolling buffer)
         if: always()
         env:
           SERVE_SIM_VERSION: ${{ inputs.serve_sim_version || '0.1.50-beta.189' }}
+          DEVICE_NAME: ${{ inputs.device_name }}
+          RUNTIME_HINT: ${{ inputs.runtime_hint }}
         run: bash scripts/probe-stream.sh stream
       - run: bash scripts/probe-ios.sh ax
       - run: bash scripts/probe-ios.sh input

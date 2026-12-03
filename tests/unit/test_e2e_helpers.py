@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "packages", "mobilelab"))
 
-from mobilelab.e2e import find_field, ref_candidates  # noqa: E402
+from mobilelab.e2e import center_of, find_field, ref_candidates  # noqa: E402
 
 TREE = {
     "role": "window",
@@ -56,6 +56,26 @@ APP_TREE = {
         {"role": "button", "label": "Increment", "ref": "@e3"},
     ],
 }
+
+
+class CenterOfTests(unittest.TestCase):
+    """serve-sim publishes frame+center; the Android tree publishes bounds."""
+
+    def test_serve_sim_node(self):
+        node = {"frame": {"x": 24, "y": 312, "w": 342, "h": 34},
+                "center": {"x": 195, "y": 329}}
+        self.assertEqual(center_of(node), (195, 329))
+
+    def test_serve_sim_frame_without_center(self):
+        node = {"frame": {"x": 10, "y": 20, "w": 100, "h": 40}}
+        self.assertEqual(center_of(node), (60, 40))
+
+    def test_android_bounds(self):
+        node = {"bounds": {"x": 0, "y": 100, "width": 200, "height": 80}}
+        self.assertEqual(center_of(node), (100, 140))
+
+    def test_nothing_locatable(self):
+        self.assertIsNone(center_of({"label": "x"}))
 
 
 class FindFieldTests(unittest.TestCase):

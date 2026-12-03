@@ -109,6 +109,12 @@ def center_of(node: Dict[str, Any]) -> Optional[tuple]:
     """Best-effort centre of an accessibility node, across both tree shapes."""
     if not isinstance(node, dict):
         return None
+    # serve-sim (iOS) publishes {"frame": {x,y,w,h}, "center": {x,y}}; the Android
+    # tree uses {"bounds": {x,y,width,height}}. Miss both and a semantic tap
+    # silently never happens.
+    centre = node.get("center")
+    if isinstance(centre, dict) and centre.get("x") is not None and centre.get("y") is not None:
+        return int(centre["x"]), int(centre["y"])
     for key in ("bounds", "frame", "rect"):
         box = node.get(key)
         if not isinstance(box, dict):
@@ -117,6 +123,8 @@ def center_of(node: Dict[str, Any]) -> Optional[tuple]:
             return int(box["center_x"]), int(box["center_y"])
         if {"x", "y", "width", "height"} <= set(box):
             return int(box["x"]) + int(box["width"]) // 2, int(box["y"]) + int(box["height"]) // 2
+        if {"x", "y", "w", "h"} <= set(box):
+            return int(box["x"]) + int(box["w"]) // 2, int(box["y"]) + int(box["h"]) // 2
     for key in ("centerX", "cx"):
         if key in node:
             return int(node[key]), int(node.get("centerY") or node.get("cy") or 0)
@@ -485,7 +493,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 # what made this check flap on a slow Intel simulator.
                 landed = False
                 tree2 = client.op("get_ui_tree")
-                deadline = time.time() + 12
+                # The simulator's accessibility snapshot can lag a text change by
+                # ~20 s (measured live: the field and the Echo label showed the
+                # text well after 12 s), so poll for 30 s before calling it a miss.
+                deadline = time.time() + 30
                 while time.time() < deadline:
                     if typed.lower() in " ".join(collect_text(tree2)).lower():
                         landed = True

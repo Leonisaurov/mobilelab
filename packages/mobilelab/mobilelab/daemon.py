@@ -849,10 +849,13 @@ class Daemon:
         handler.send_header("X-Accel-Buffering", "no")
         handler.end_headers()
         session.metrics["stream_clients"] += 1
-        self.log(f"stream client attached ({note}, fps<={fps})")
+        # Do not log `note`/`fps` here: this path takes neither, and referencing them
+        # raised NameError after the headers were queued, so every H.264 client got a
+        # closed socket instead of a stream (measured: http_status 0, 0 bytes).
+        self.log("avcc client attached")
         session.metrics["avcc_clients"] = session.metrics.get("avcc_clients", 0) + 1
         try:
-            for chunk in stream():
+            for chunk in chunks:      # iterate the generator we created, not a new one
                 handler.wfile.write(chunk)
                 handler.wfile.flush()
                 session.metrics["bytes_served"] = session.metrics.get("bytes_served", 0) + len(chunk)

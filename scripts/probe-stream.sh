@@ -303,13 +303,62 @@ sck() {
   for f in motion physical; do
     [ -s "$OUT/sck/$f.mp4" ] && log "$f.mp4: $(wc -c < "$OUT/sck/$f.mp4" | tr -d ' ') bytes"
   done
+} 
+
+sckstream() {
+  # Serve the window as H.264 through serve-sim's envelope and measure it with the
+  # same counter we use for serve-sim, so the numbers are comparable.
+  local U; U=$(udid)
+  bash tools/sck-capture/build.sh "$OUT/sck" >>"$SUM" 2>&1 || { log "spike build failed"; return 1; }
+  if [ ! -x "$OUT/sck/sck-stream" ]; then
+    log "sck-stream was not built"
+    return 1
+  fi
+  open -ga Simulator >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do pgrep -x Simulator >/dev/null && break; sleep 1; done
+
+  nohup "$OUT/sck/sck-stream" --port 3210 --fps 30 >"$OUT/sck/stream.log" 2>&1 &
+  local pid=$!
+  local healthy=no
+  for _ in $(seq 1 30); do
+    if curl -sf -m 2 http://127.0.0.1:3210/health >/dev/null 2>&1; then healthy=yes; break; fi
+    sleep 1
+  done
+  log "sck-stream health: $healthy"
+  curl -s -m 5 http://127.0.0.1:3210/health | tee -a "$SUM"; echo
+
+  if [ "$healthy" = "yes" ]; then
+    log "measuring the helper's /stream.avcc (screen still)"
+    $RWT 60 -- python3 scripts/measure_stream_window.py avcc \
+      http://127.0.0.1:3210/stream.avcc 4 | tee -a "$SUM" || true
+
+    ensure_server "$U" >/dev/null 2>&1 || true
+    (
+      for _ in $(seq 1 20); do
+        serve-sim rotate portrait -d "$U" >/dev/null 2>&1; sleep 0.25
+        serve-sim rotate portrait_upside_down -d "$U" >/dev/null 2>&1; sleep 0.25
+      done
+    ) &
+    local anim=$!
+    log "measuring the helper's /stream.avcc (device rotating)"
+    $RWT 60 -- python3 scripts/measure_stream_window.py avcc \
+      http://127.0.0.1:3210/stream.avcc 4 | tee -a "$SUM" || true
+    kill "$anim" 2>/dev/null || true
+    wait "$anim" 2>/dev/null || true
+  fi
+
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  log "--- sck-stream log (tail) ---"
+  tail -8 "$OUT/sck/stream.log" | tee -a "$SUM"
 }
 
 case "${1:-all}" in
   caps) caps ;;
   sck) sck ;;
+  sckstream) sckstream ;;
   backend) backend ;;
   stream) stream ;;
   all) caps; stream; backend ;;
-  *) echo "usage: probe-stream.sh [caps|stream|backend|sck|all]" >&2; exit 2 ;;
+  *) echo "usage: probe-stream.sh [caps|stream|backend|sck|sckstream|all]" >&2; exit 2 ;;
 esac

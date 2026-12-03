@@ -44,6 +44,11 @@ jobs:
         env:
           DEVICE_NAME: ${{ inputs.device_name }}
         run: bash scripts/probe-stream.sh sck
+      - name: ScreenCaptureKit stream (H.264 over HTTP, same envelope)
+        if: always()
+        env:
+          DEVICE_NAME: ${{ inputs.device_name }}
+        run: bash scripts/probe-stream.sh sckstream
       - name: Streaming capabilities (VideoToolbox, ScreenCaptureKit)
         if: always()
         env:

@@ -1,0 +1,349 @@
+// Streaming spike: serve the Simulator window as H.264 over HTTP.
+//
+// Second step of the "own helper" option. The file spike proved the capture path
+// (55.9 fps still, 17.9 fps while rotating, against serve-sim's 1.9-3.5). This one
+// proves the *wire*: the same envelope serve-sim uses, so `daemon.relay_avcc` and
+// the browser's WebCodecs path work without changes.
+//
+//   GET /stream.avcc   [len:u32 BE][tag:u8][payload] chunks
+//                      first chunk: tag 0 + avcC description
+//                      then:        tag 1 + one NAL unit
+//   GET /health        {"status":"ok","frames":N,"fps":F,"width":W,"height":H}
+//
+//   sck-stream --port 3210 [--fps 30] [--bitrate 8] [--app Simulator]
+//
+// One client at a time is enough: the daemon relays to every browser.
+//
+// Build: tools/sck-capture/build.sh
+
+import AppKit
+import CoreMedia
+import Network
+import ScreenCaptureKit
+import VideoToolbox
+
+func argument(_ name: String, _ fallback: String) -> String {
+    let args = CommandLine.arguments
+    if let index = args.firstIndex(of: "--\(name)"), index + 1 < args.count {
+        return args[index + 1]
+    }
+    return fallback
+}
+
+let port = UInt16(argument("port", "3210")) ?? 3210
+let targetFPS = Double(argument("fps", "30")) ?? 30
+let bitrateMbps = Double(argument("bitrate", "8")) ?? 8
+let appName = argument("app", "Simulator")
+
+// ── one client, and the statistics ─────────────────────────────────────────
+
+final class Sink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var connection: NWConnection?
+    private var descriptionSent = false
+    private(set) var frames = 0
+    private(set) var width = 0
+    private(set) var height = 0
+    private var lastFrameAt = Date()
+
+    func attach(_ new: NWConnection) {
+        lock.lock()
+        connection?.cancel()          // one viewer: a new one replaces the old
+        connection = new
+        descriptionSent = false
+        lock.unlock()
+    }
+
+    func detach(_ old: NWConnection) {
+        lock.lock()
+        if connection === old { connection = nil }
+        lock.unlock()
+    }
+
+    func noteSize(_ w: Int, _ h: Int) {
+        lock.lock(); width = w; height = h; lock.unlock()
+    }
+
+    /// Send already-framed bytes, skipping everything if nobody is listening.
+    func send(_ data: Data) {
+        lock.lock()
+        let target = connection
+        lock.unlock()
+        guard let target else { return }
+        target.send(content: data, completion: .contentProcessed { error in
+            if error != nil { self.detach(target) }
+        })
+    }
+
+    /// The decoder needs the description exactly once per connection.
+    func markDescriptionSent() {
+        lock.lock(); descriptionSent = true; lock.unlock()
+    }
+
+    func needsDescription() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !descriptionSent && connection != nil
+    }
+
+    func countFrame() {
+        lock.lock(); frames += 1; lastFrameAt = Date(); lock.unlock()
+    }
+
+    func stats() -> (frames: Int, width: Int, height: Int) {
+        lock.lock(); defer { lock.unlock() }
+        return (frames, width, height)
+    }
+}
+
+let sink = Sink()
+
+/// [len:u32 BE][tag:u8][payload]
+func envelope(tag: UInt8, payload: Data) -> Data {
+    var out = Data(capacity: payload.count + 5)
+    var length = UInt32(payload.count + 1).bigEndian
+    withUnsafeBytes(of: &length) { out.append(contentsOf: $0) }
+    out.append(tag)
+    out.append(payload)
+    return out
+}
+
+// ── encoder ────────────────────────────────────────────────────────────────
+
+final class Encoder: @unchecked Sendable {
+    private let session: VTCompressionSession
+    private var sentDescription = false
+
+    init?(width: Int, height: Int, fps: Double, bitsPerSecond: Int) {
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(width), height: Int32(height),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: { refcon, sourceFrameRefcon, status, _, sampleBuffer in
+                guard status == noErr, let sourceFrameRefcon, let sampleBuffer else { return }
+                let encoder = Unmanaged<Encoder>.fromOpaque(sourceFrameRefcon).takeUnretainedValue()
+                encoder.handle(sampleBuffer)
+            },
+            refcon: nil,
+            compressionSessionOut: &session)
+        guard status == noErr, let session else {
+            FileHandle.standardError.write("VTCompressionSessionCreate failed: \(status)\n".data(using: .utf8)!)
+            return nil
+        }
+        self.session = session
+        // Int does not bridge to CFNumber by itself; NSNumber does.
+        _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
+                                 value: kVTProfileLevel_H264_Main_AutoLevel)
+        _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
+                                 value: NSNumber(value: bitsPerSecond))
+        _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                                 value: NSNumber(value: Int(fps * 2)))
+        VTCompressionSessionPrepareToEncodeFrames(session)
+    }
+
+    func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime) {
+        VTCompressionSessionEncodeFrame(
+            session, imageBuffer: pixelBuffer, presentationTimeStamp: pts,
+            duration: .invalid, frameProperties: nil,
+            sourceFrameRefcon: Unmanaged.passUnretained(self).toOpaque(),
+            infoFlagsOut: nil)
+    }
+
+    /// avcC, exactly as the browser expects it before the first NAL.
+    private func descriptionData(_ format: CMFormatDescription) -> Data? {
+        var spsPointer: UnsafePointer<UInt8>?
+        var spsSize = 0
+        var count = 0
+        guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            format, parameterSetIndex: 0, parameterSetPointerOut: &spsPointer,
+            parameterSetSizeOut: &spsSize, parameterSetCountOut: &count,
+            nalUnitHeaderLengthOut: nil) == noErr, let spsPointer, spsSize >= 4 else { return nil }
+
+        var ppsPointer: UnsafePointer<UInt8>?
+        var ppsSize = 0
+        guard CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            format, parameterSetIndex: 1, parameterSetPointerOut: &ppsPointer,
+            parameterSetSizeOut: &ppsSize, parameterSetCountOut: nil,
+            nalUnitHeaderLengthOut: nil) == noErr, let ppsPointer, ppsSize > 0 else { return nil }
+
+        var out = Data([0x01, spsPointer[1], spsPointer[2], spsPointer[3], 0xFF, 0xE1])
+        var spsLength = UInt16(spsSize).bigEndian
+        withUnsafeBytes(of: &spsLength) { out.append(contentsOf: $0) }
+        out.append(Data(bytes: spsPointer, count: spsSize))
+        out.append(0x01)
+        var ppsLength = UInt16(ppsSize).bigEndian
+        withUnsafeBytes(of: &ppsLength) { out.append(contentsOf: $0) }
+        out.append(Data(bytes: ppsPointer, count: ppsSize))
+        return out
+    }
+
+    func handle(_ sampleBuffer: CMSampleBuffer) {
+        guard let format = CMSampleBufferGetFormatDescription(sampleBuffer) else { return }
+        if sink.needsDescription(), let avcc = descriptionData(format) {
+            sink.send(envelope(tag: 0, payload: avcc))
+            sink.markDescriptionSent()
+        }
+        guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        var total = 0
+        var pointer: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil,
+                                          totalLengthOut: &total, dataPointerOut: &pointer) == noErr,
+              let pointer else { return }
+        var offset = 0
+        var out = Data()
+        while offset + 4 <= total {
+            var length: UInt32 = 0
+            memcpy(&length, pointer + offset, 4)
+            length = UInt32(bigEndian: length)
+            offset += 4
+            guard length > 0, offset + Int(length) <= total else { break }
+            out.append(envelope(tag: 1, payload: Data(bytes: pointer + offset, count: Int(length))))
+            offset += Int(length)
+        }
+        if !out.isEmpty {
+            sink.send(out)
+            sink.countFrame()
+        }
+    }
+}
+
+// ── capture ────────────────────────────────────────────────────────────────
+
+final class Capture: NSObject, SCStreamOutput, @unchecked Sendable {
+    private var encoder: Encoder?
+
+    func start() async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let candidates = content.windows.filter {
+            ($0.owningApplication?.applicationName ?? "").contains(appName)
+                && $0.frame.width > 200 && $0.frame.height > 200
+        }
+        guard let window = candidates.max(by: {
+            $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height
+        }) else {
+            FileHandle.standardError.write("no \(appName) window among \(content.windows.count)\n".data(using: .utf8)!)
+            exit(3)
+        }
+        let width = Int(window.frame.width) * 2
+        let height = Int(window.frame.height) * 2
+        sink.noteSize(width, height)
+        guard let encoder = Encoder(width: width, height: height, fps: targetFPS,
+                                    bitsPerSecond: Int(bitrateMbps * 1_000_000)) else { exit(2) }
+        self.encoder = encoder
+
+        let config = SCStreamConfiguration()
+        config.width = width
+        config.height = height
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.showsCursor = false
+        config.queueDepth = 6
+
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let stream = SCStream(filter: filter, configuration: config, delegate: nil)
+        try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: .global(qos: .userInteractive))
+        try await stream.startCapture()
+        print("streaming \(window.frame.width)x\(window.frame.height) -> \(width)x\(height) @ \(Int(targetFPS))fps")
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+                of type: SCStreamOutputType) {
+        guard type == .screen, sampleBuffer.isValid,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        encoder?.encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+    }
+}
+
+// ── HTTP ───────────────────────────────────────────────────────────────────
+
+final class Server: @unchecked Sendable {
+    private let listener: NWListener
+
+    init(port: UInt16) throws {
+        let parameters = NWParameters.tcp
+        parameters.allowLocalEndpointReuse = true
+        parameters.requiredInterfaceType = .loopback
+        listener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port)!)
+    }
+
+    func run() {
+        listener.newConnectionHandler = { connection in
+            connection.start(queue: .global())
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { data, _, _, _ in
+                guard let data, let text = String(data: data, encoding: .utf8),
+                      let requestLine = text.split(separator: "\r\n").first else {
+                    connection.cancel(); return
+                }
+                let parts = requestLine.split(separator: " ")
+                let path = parts.count > 1 ? String(parts[1]) : "/"
+                switch path {
+                case "/health":
+                    let stats = sink.stats()
+                    let body = "{\"status\":\"ok\",\"frames\":\(stats.frames),\"width\":\(stats.width),\"height\":\(stats.height)}"
+                    connection.send(content: Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)".utf8),
+                                    completion: .contentProcessed { _ in connection.cancel() })
+                case "/stream.avcc":
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                    connection.send(content: Data(head.utf8), completion: .contentProcessed { _ in
+                        sink.attach(connection)
+                        connection.stateUpdateHandler = { state in
+                            if case .failed = state { sink.detach(connection) }
+                            if case .cancelled = state { sink.detach(connection) }
+                        }
+                    })
+                default:
+                    connection.send(content: Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".utf8),
+                                    completion: .contentProcessed { _ in connection.cancel() })
+                }
+            }
+        }
+        listener.start(queue: .global())
+    }
+}
+
+// ── main ───────────────────────────────────────────────────────────────────
+
+@main
+struct StreamMain {
+    static func main() {
+        // A CLI tool has no window-server connection and ScreenCaptureKit asserts
+        // on that. An accessory NSApplication gives it one, no dock icon.
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        _ = CGMainDisplayID()
+
+        do {
+            let server = try Server(port: port)
+            server.run()
+            print("sck-stream on 127.0.0.1:\(port)")
+        } catch {
+            FileHandle.standardError.write("listener failed: \(error)\n".data(using: .utf8)!)
+            exit(5)
+        }
+
+        let capture = Capture()
+        Task {
+            do { try await capture.start() } catch {
+                FileHandle.standardError.write("capture failed: \(error)\n".data(using: .utf8)!)
+                exit(4)
+            }
+        }
+
+        // Periodic stats, so a log shows whether frames are flowing at all. A
+        // DispatchSourceTimer, not a RunLoop Timer: dispatchMain() runs no run loop.
+        let statsTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        statsTimer.schedule(deadline: .now() + 5, repeating: 5)
+        statsTimer.setEventHandler {
+            let stats = sink.stats()
+            print("SCK_LIVE frames=\(stats.frames) size=\(stats.width)x\(stats.height)")
+        }
+        statsTimer.resume()
+
+        dispatchMain()
+    }
+}

@@ -124,6 +124,33 @@ SCK_WINDOW 299x681 -> 598x1362   (unchanged after Cmd+1)
   helper would ship at ~50% scale unless the window size can be set another way
   (untested: a Simulator preference, or launching it with a fixed scale).
 
+## The helper works: 27.9 fps still, 14.2 fps under rotation
+
+Run `47084828928`, same measurement counter used for serve-sim, same envelope:
+
+| Stream | frames | fps | KB/frame | KB/s |
+| --- | --- | --- | --- | --- |
+| helper `/stream.avcc`, screen still | 112 / 4.01 s | **27.9** | 0.9 | 26.5 |
+| helper `/stream.avcc`, device rotating | 83 / 5.85 s | **14.2** | 0.7 | 10.1 |
+| serve-sim `/stream.avcc`, same run | 16 / 6.23 s | 2.6 | 41.6 | 107.0 |
+
+11x the frame rate at a quarter of the bandwidth, decoded by the client we already
+have (`tags: {0:1, 1:111}` — one avcC description, then NAL units).
+
+**The recipe matters**, because five failures in a row came from getting it wrong:
+
+1. `@main` with an **async** `main()`; never `dispatchMain()`, which owns the main
+   actor and starves `startCapture()`.
+2. `NSApplication.shared` with `.accessory` — a CLI tool has no window-server
+   connection and ScreenCaptureKit asserts (`CGS_REQUIRE_INIT`).
+3. **Do not relaunch Simulator** before capturing, and do not touch its window size.
+   A window at Physical Size (1368x2792) does not fit the 1024x768 virtual display and
+   ScreenCaptureKit then delivers zero frames, even after a relaunch.
+4. Poll for the window (`SCShareableContent` can miss it while the app registers).
+5. `startCapture(completionHandler:)` rather than `await` (the async form hung with no
+   error), **retain the `SCStream`** (ARC killed it silently in a function that
+   returns), and create the encoder lazily on the first frame.
+
 ## Second finding: the pinned serve-sim no longer captures on the Intel image
 
 Every measurement attempt after 02:30 (07 runs) died the same way — including

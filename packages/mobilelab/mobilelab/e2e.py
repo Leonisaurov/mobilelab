@@ -310,11 +310,25 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         # 1b) semantic interaction: tap an element ref and require a real change
         if args.platform == "ios":
-            candidate = first_ref(tree)
+            # Refs are snapshots, not names: the tree captured before the pixel
+            # tap can describe a screen that no longer exists, and serve-sim
+            # answers "@e19 is stale". Take a fresh tree, and if a ref still goes
+            # stale between the two calls, take another one and retry once.
+            tree_ref = client.op("get_ui_tree")
+            candidate = first_ref(tree_ref)
             if candidate:
-                before_texts = set(collect_text(tree))
+                before_texts = set(collect_text(tree_ref))
                 t = time.time()
-                client.op("tap", ref=candidate["ref"])
+                try:
+                    client.op("tap", ref=candidate["ref"])
+                except MobileLabError as exc:
+                    if "stale" not in exc.message.lower():
+                        raise
+                    print("  note: ref went stale, taking a fresh snapshot", flush=True)
+                    tree_ref = client.op("get_ui_tree")
+                    candidate = first_ref(tree_ref)
+                    before_texts = set(collect_text(tree_ref))
+                    client.op("tap", ref=candidate["ref"])
                 time.sleep(2.5)
                 tree_after = client.op("get_ui_tree")
                 after_texts = set(collect_text(tree_after))
@@ -365,11 +379,21 @@ def main(argv: Optional[List[str]] = None) -> int:
                     time.sleep(1.2)
                 t = time.time()
                 client.op("type_text", text=typed)
-                time.sleep(2.0)
+                # The field does not publish its text the instant the HID event
+                # lands: poll instead of reading once at a fixed 2 s, which is
+                # what made this check flap on a slow Intel simulator.
+                landed = False
                 tree2 = client.op("get_ui_tree")
-                landed = typed.lower() in " ".join(collect_text(tree2)).lower()
+                deadline = time.time() + 12
+                while time.time() < deadline:
+                    if typed.lower() in " ".join(collect_text(tree2)).lower():
+                        landed = True
+                        break
+                    time.sleep(1.5)
+                    tree2 = client.op("get_ui_tree")
                 report.ok("type_text", {"text": typed, "focused_by": focused,
-                                        "visible_in_tree": landed},
+                                        "visible_in_tree": landed,
+                                        "visible_after_s": round(time.time() - t, 1)},
                           round(time.time() - t, 2))
                 if not landed:
                     report.fail("type_text_visible",

@@ -195,9 +195,39 @@ for name, line in rows:
 PY
 }
 
+backend() {
+  # Production path: let the backend boot the device and start serve-sim, then
+  # measure the helper it produced. The standalone middleware server crashes on
+  # this image; this is what we actually ship.
+  log "measuring through IOSBackend.prepare()"
+  $RWT 600 -- python3 scripts/measure_backend_stream.py "$OUT/backend" 6 \
+    > "$OUT/stream-backend.json" 2>>"$SUM"
+  python3 - "$OUT" <<'IPY' | tee -a "$SUM"
+import json, os, sys
+path = os.path.join(sys.argv[1], "stream-backend.json")
+if not os.path.exists(path):
+    print("backend measurement produced no output"); raise SystemExit(0)
+raw = open(path).read().strip().splitlines()
+data = json.loads(raw[-1]) if raw else {}
+if "error" in data:
+    print(f"BACKEND ERROR: {data['error']}")
+for key in ("mjpeg", "avcc", "buffer_640", "buffer_960"):
+    entry = data.get(key)
+    if not entry:
+        continue
+    if isinstance(entry, dict) and "mode" in entry:
+        print(f"  {key}: frames={entry.get('frames')} fps={entry.get('fps')} "
+              f"kb_per_frame={entry.get('kb_per_frame')} kb_per_s={entry.get('kb_per_s')}")
+    else:
+        print(f"  {key}: {json.dumps(entry)[:200]}")
+print("  routes:", data.get("routes"))
+IPY
+}
+
 case "${1:-all}" in
   caps) caps ;;
+  backend) backend ;;
   stream) stream ;;
-  all) caps; stream ;;
-  *) echo "usage: probe-stream.sh [caps|stream|all]" >&2; exit 2 ;;
+  all) caps; stream; backend ;;
+  *) echo "usage: probe-stream.sh [caps|stream|backend|all]" >&2; exit 2 ;;
 esac

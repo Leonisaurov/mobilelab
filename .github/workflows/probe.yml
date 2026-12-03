@@ -46,8 +46,17 @@ jobs:
           DEVICE_NAME: ${{ inputs.device_name }}
           RUNTIME_HINT: ${{ inputs.runtime_hint }}
         run: bash scripts/probe-stream.sh caps
-      - name: Streaming throughput (MJPEG, AVCC, rolling buffer)
+      - name: Streaming throughput through the backend (production path)
         if: always()
+        env:
+          SERVE_SIM_VERSION: ${{ inputs.serve_sim_version || '0.1.50-beta.189' }}
+          SERVE_SIM_CODEC: mjpeg
+          DEVICE_NAME: ${{ inputs.device_name }}
+          RUNTIME_HINT: ${{ inputs.runtime_hint }}
+        run: bash scripts/probe-stream.sh backend
+      - name: Streaming throughput (standalone serve-sim, expected to crash)
+        if: always()
+        continue-on-error: true
         env:
           SERVE_SIM_VERSION: ${{ inputs.serve_sim_version || '0.1.50-beta.189' }}
           DEVICE_NAME: ${{ inputs.device_name }}

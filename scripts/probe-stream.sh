@@ -199,6 +199,13 @@ backend() {
   # Production path: let the backend boot the device and start serve-sim, then
   # measure the helper it produced. The standalone middleware server crashes on
   # this image; this is what we actually ship.
+  local ss; ss="$(command -v serve-sim || true)"
+  if [ -z "$ss" ]; then
+    npm i -g "serve-sim@${SERVE_SIM_VERSION:-0.1.50-beta.189}" >>"$SUM" 2>&1
+    ss="$(command -v serve-sim || true)"
+  fi
+  if [ -n "$ss" ]; then export MOBILELAB_SERVE_SIM="$ss"; fi
+  log "serve-sim: ${ss:-NOT FOUND} (PATH=$PATH)"
   log "measuring through IOSBackend.prepare()"
   $RWT 600 -- python3 scripts/measure_backend_stream.py "$OUT/backend" 6 \
     > "$OUT/stream-backend.json" 2>>"$SUM"

@@ -236,6 +236,8 @@ final class Encoder: @unchecked Sendable {
 final class Capture: NSObject, SCStreamOutput, @unchecked Sendable {
     private var encoder: Encoder?
     private var framesSeen = 0
+    private var outWidth = 0
+    private var outHeight = 0
 
     var seen: Int { framesSeen }
     var submitted: Int { encoder?.submitted ?? 0 }
@@ -287,9 +289,6 @@ final class Capture: NSObject, SCStreamOutput, @unchecked Sendable {
             print("SCK_EVENT window \(width)x\(height) is implausible; capturing \(outW)x\(outH)")
         }
         sink.noteSize(outW, outH)
-        guard let encoder = Encoder(width: outW, height: outH, fps: targetFPS,
-                                    bitsPerSecond: Int(bitrateMbps * 1_000_000)) else { exit(2) }
-        self.encoder = encoder
 
         let config = SCStreamConfiguration()
         config.width = outW
@@ -297,13 +296,24 @@ final class Capture: NSObject, SCStreamOutput, @unchecked Sendable {
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.showsCursor = false
-        config.queueDepth = 6
+        config.queueDepth = 8
+        self.outWidth = outW
+        self.outHeight = outH
 
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let stream = SCStream(filter: filter, configuration: config, delegate: nil)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: .global(qos: .userInteractive))
-        try await stream.startCapture()
-        print("SCK_EVENT streaming window \(Int(window.frame.width))x\(Int(window.frame.height)) -> \(outW)x\(outH) @ \(Int(targetFPS))fps")
+        print("SCK_EVENT starting capture")
+        // Completion handler, not `await`: the async form hung with no timeout and no
+        // error, leaving the helper serving /health while capturing nothing. This way
+        // a failure is a message we can see.
+        stream.startCapture { error in
+            if let error {
+                print("SCK_EVENT startCapture error: \(error)")
+            } else {
+                print("SCK_EVENT streaming window \(Int(window.frame.width))x\(Int(window.frame.height)) -> \(outW)x\(outH) @ \(Int(targetFPS))fps")
+            }
+        }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
@@ -312,6 +322,15 @@ final class Capture: NSObject, SCStreamOutput, @unchecked Sendable {
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         if framesSeen == 0 { print("SCK_EVENT first capture frame") }
         framesSeen += 1
+        // Lazy: the encoder is created on the first frame. Building it before
+        // startCapture() was one of the two places the helper could hang, and a
+        // capture should never depend on the encoder being ready.
+        if encoder == nil {
+            print("SCK_EVENT creating encoder \(outWidth)x\(outHeight)")
+            encoder = Encoder(width: outWidth, height: outHeight, fps: targetFPS,
+                              bitsPerSecond: Int(bitrateMbps * 1_000_000))
+            print("SCK_EVENT encoder \(encoder == nil ? "failed" : "ready")")
+        }
         encoder?.encode(pixelBuffer, pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
     }
 }

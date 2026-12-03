@@ -286,6 +286,48 @@ def wait_ready(http: HttpClient, sid: str, timeout: float = 600) -> Dict[str, An
     raise Failure(f"session not ready after {timeout}s: {last.get('status')}")
 
 
+def verify_streams(report, args, sid: str) -> None:
+    """Both stream paths. Cheap, needs no accessibility bridge, runs early.
+
+    MJPEG is what the browser falls back to; H.264 is what the capture helper feeds
+    (and what serve-sim produces natively). An empty 200 on either is a failure; 404/
+    501 on H.264 is reported, not failed, because Android does not offer it.
+    """
+    http = HttpClient(args.server, args.token, timeout=60)
+    t = time.time()
+    frames, stream_bytes, stream_status = count_stream_frames(
+        args.server, args.token, sid, seconds=6)
+    if frames == 0:
+        print(f"  warn: no frames in 6s (status={stream_status}, "
+              f"bytes={stream_bytes})", flush=True)
+    probe = {}
+    try:
+        probe = http.json("GET", f"/v1/sessions/{sid}/stream.probe?seconds=4", timeout=30)
+    except MobileLabError as exc:
+        probe = {"error": exc.message}
+    report.ok("stream_frames", {"frames": frames, "bytes": stream_bytes,
+                                "http_status": stream_status, "backend_probe": probe},
+              round(time.time() - t, 2))
+    if frames == 0 or not probe.get("frames"):
+        report.fail("stream_verified", "the live stream carried no frames",
+                    {"client_frames": frames, "backend_probe": probe})
+
+    t = time.time()
+    aframes, abytes, astatus, atags = count_avcc_frames(
+        args.server, args.token, sid, seconds=6)
+    if astatus in (404, 501):
+        report.ok("stream_avcc", {"http_status": astatus,
+                                  "note": "not offered on this platform"})
+    else:
+        report.ok("stream_avcc", {"frames": aframes, "bytes": abytes,
+                                  "http_status": astatus, "tags": atags},
+                  round(time.time() - t, 2))
+        if astatus != 200 or aframes == 0:
+            report.fail("stream_avcc_frames",
+                        "the H.264 stream carried no frames",
+                        {"frames": aframes, "http_status": astatus, "tags": atags})
+
+
 def count_avcc_frames(server: str, token: str, sid: str, seconds: float = 6.0):
     """Count H.264 frames in /stream.avcc: 4-byte length (tag + payload), then a tag.
 
@@ -431,6 +473,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             report.fail("screenshot", f"PNG too small ({len(shot)} bytes)")
         report.ok("screenshot", {"bytes": len(shot), "size": [w, h]},
                   round(time.time() - t, 2))
+
+        # Streams before the UI checks: they need no accessibility bridge, they are
+        # cheap, and they are the part most likely to regress. The AX tree has failed
+        # here (503 while the bridge attaches) and it used to abort the run before the
+        # stream was ever counted.
+        verify_streams(report, args, sid)
 
         tree = client.op("get_ui_tree")
         texts = collect_text(tree)
@@ -647,45 +695,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 report.fail("auth_rejects_bad_token", f"unexpected status {exc.status}")
 
-        # 7) live stream must carry real frames.
-        # Read with a bounded socket loop: the stream never ends, so `read()` on
-        # it can only ever time out — which is what produced "0 frames" earlier
-        # even when the relay was fine.
-        t = time.time()
-        frames, stream_bytes, stream_status = count_stream_frames(
-            args.server, args.token, sid, seconds=6)
-        if frames == 0:
-            print(f"  warn: no frames in 6s (status={stream_status}, "
-                  f"bytes={stream_bytes})", flush=True)
-        probe = {}
-        try:
-            probe = http.json("GET", f"/v1/sessions/{sid}/stream.probe?seconds=4", timeout=30)
-        except MobileLabError as exc:
-            probe = {"error": exc.message}
-        report.ok("stream_frames", {"frames": frames, "bytes": stream_bytes,
-                                    "http_status": stream_status, "backend_probe": probe},
-                  round(time.time() - t, 2))
-        if frames == 0 or not probe.get("frames"):
-            report.fail("stream_verified", "the live stream carried no frames",
-                        {"client_frames": frames, "backend_probe": probe})
-
-        # 7b) the H.264 path. This is the one the capture helper feeds when enabled,
-        # so counting it is the difference between "the helper runs" and "the daemon
-        # serves the helper's frames".
-        t = time.time()
-        aframes, abytes, astatus, atags = count_avcc_frames(
-            args.server, args.token, sid, seconds=6)
-        if astatus in (404, 501):
-            report.ok("stream_avcc", {"http_status": astatus,
-                                      "note": "not offered on this platform"})
-        else:
-            report.ok("stream_avcc", {"frames": aframes, "bytes": abytes,
-                                      "http_status": astatus, "tags": atags},
-                      round(time.time() - t, 2))
-            if astatus != 200 or aframes == 0:
-                report.fail("stream_avcc_frames",
-                            "the H.264 stream carried no frames",
-                            {"frames": aframes, "http_status": astatus, "tags": atags})
+        # 7) / 7b) the streams were verified earlier, right after the screenshot.
 
         session = client.session()
         report.ok("artifacts", {"files": session.get("artifacts"),

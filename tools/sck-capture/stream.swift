@@ -235,6 +235,10 @@ final class Encoder: @unchecked Sendable {
 
 final class Capture: NSObject, SCStreamOutput, @unchecked Sendable {
     private var encoder: Encoder?
+    // The stream must outlive start(): with the completion-handler API start() returns
+    // immediately, and a local SCStream is deallocated right after — capture then runs
+    // with no output and no error (observed: 0 frames, "streaming" printed).
+    private var stream: SCStream?
     private var framesSeen = 0
     private var outWidth = 0
     private var outHeight = 0
@@ -303,6 +307,7 @@ final class Capture: NSObject, SCStreamOutput, @unchecked Sendable {
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let stream = SCStream(filter: filter, configuration: config, delegate: nil)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: .global(qos: .userInteractive))
+        self.stream = stream          // keep it alive: see the property comment
         print("SCK_EVENT starting capture")
         // Completion handler, not `await`: the async form hung with no timeout and no
         // error, leaving the helper serving /health while capturing nothing. This way

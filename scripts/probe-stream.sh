@@ -216,9 +216,19 @@ backend() {
       xcrun simctl erase "$U" >/dev/null 2>&1 || true
     fi
   fi
-  log "measuring through IOSBackend.prepare()"
+  (
+    for _ in $(seq 1 90); do
+      serve-sim rotate portrait -d "$(udid)" >/dev/null 2>&1
+      sleep 0.2
+      serve-sim rotate portrait_upside_down -d "$(udid)" >/dev/null 2>&1
+      sleep 0.2
+    done
+  ) &
+  local anim=$!
+  log "measuring through IOSBackend.prepare() (screen rotating)"
   $RWT 600 -- python3 scripts/measure_backend_stream.py "$OUT/backend" 6 \
     > "$OUT/stream-backend.json" 2>>"$SUM"
+  kill "$anim" 2>/dev/null || true
   python3 - "$OUT" <<'IPY' | tee -a "$SUM"
 import json, os, sys
 path = os.path.join(sys.argv[1], "stream-backend.json")

@@ -56,17 +56,25 @@ def main() -> int:
         report["codec"] = cfg.codec
         print(json.dumps({"prepared": report}), file=sys.stderr, flush=True)
 
-        report["mjpeg"] = measure_mjpeg(f"{base}/stream.mjpeg", seconds)
-        report["avcc"] = measure_avcc(f"{base}/stream.avcc", seconds)
+        for key, url, fn in (("mjpeg", f"{base}/stream.mjpeg", measure_mjpeg),
+                             ("avcc", f"{base}/stream.avcc", measure_avcc)):
+            try:
+                report[key] = fn(url, seconds)
+            except Exception as exc:  # noqa: BLE001
+                report[key] = {"mode": key, "error": f"{type(exc).__name__}: {exc}"}
 
         for size in (640, 960):
-            start = backend.http.request("POST", f"/buffer/start?fps=10&size={size}&quality=0.6")
-            status, body, _ = start
-            entry: dict = {"start_http": status,
-                           "start_body": body[:200].decode("latin-1", "replace")}
-            if status == 200:
-                entry.update(measure_buffer(f"{base}/buffer/frame", seconds))
-                backend.http.request("POST", "/buffer/stop")
+            entry: dict = {}
+            try:
+                status, body, _ = backend.http.request(
+                    "POST", f"{base}/buffer/start?fps=10&size={size}&quality=0.6")
+                entry = {"start_http": status,
+                         "start_body": body[:200].decode("latin-1", "replace")}
+                if status == 200:
+                    entry.update(measure_buffer(f"{base}/buffer/frame", seconds))
+                    backend.http.request("POST", f"{base}/buffer/stop")
+            except Exception as exc:  # noqa: BLE001
+                entry["error"] = f"{type(exc).__name__}: {exc}"
             report[f"buffer_{size}"] = entry
     except Exception as exc:  # noqa: BLE001
         report["error"] = f"{type(exc).__name__}: {exc}"

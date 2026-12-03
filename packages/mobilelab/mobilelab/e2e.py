@@ -352,49 +352,64 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         # 1b) semantic interaction: tap an element ref and require a real change
         if args.platform == "ios":
-            # Refs are snapshots, not names, and a label's first match is often a
-            # static title. Take a fresh tree, try up to five labeled refs, and
-            # require that at least one of them changes the screen.
+            # A ref belongs to the snapshot that produced it, and the screen is
+            # often mid-transition right after the previous tap: a tree fetched
+            # half a second ago can already be stale. Allow up to three rounds of
+            # "settle, re-snapshot, try up to three labeled refs", and still
+            # require that a semantic tap visibly changed the screen.
+            t = time.time()
+            moved = False
+            used: Optional[Dict[str, Any]] = None
+            after_texts: set = set()
+            new_texts: List[str] = []
+            attempts = 0
+            tried = 0
             tree_ref = client.op("get_ui_tree")
-            candidates = ref_candidates(tree_ref)
-            if candidates:
-                t = time.time()
+            while not moved and attempts < 3:
+                attempts += 1
+                candidates = ref_candidates(tree_ref)
+                if not candidates:
+                    break
                 before_texts = set(collect_text(tree_ref))
                 after_texts = before_texts
-                used: Optional[Dict[str, Any]] = None
-                stale_retries = 0
-                for candidate in candidates:
+                retry_round = False
+                for candidate in candidates[:3]:
+                    tried += 1
                     try:
                         client.op("tap", ref=candidate["ref"])
                     except MobileLabError as exc:
-                        if "stale" not in exc.message.lower() or stale_retries >= 1:
+                        if "stale" not in exc.message.lower():
                             raise
-                        stale_retries += 1
-                        print("  note: ref went stale, taking a fresh snapshot", flush=True)
-                        time.sleep(1.0)
-                        tree_ref = client.op("get_ui_tree")
-                        before_texts = set(collect_text(tree_ref))
-                        continue
-                    time.sleep(2.0)
+                        print(f"  note: ref {candidate['ref']} went stale; settling", flush=True)
+                        retry_round = True
+                        break
+                    time.sleep(1.8)
                     tree_after = client.op("get_ui_tree")
                     after_texts = set(collect_text(tree_after))
                     if after_texts != before_texts:
-                        used = candidate
+                        moved, used = True, candidate
+                        new_texts = sorted(after_texts - before_texts)[:5]
                         break
                     before_texts = after_texts
-                moved = used is not None
-                chosen = used or candidates[0]
-                report.ok("tap_by_ref", {"ref": chosen["ref"],
-                                         "label": chosen.get("label") or chosen.get("title"),
-                                         "tree_changed": moved,
-                                         "tried": len(candidates),
-                                         "new_texts": sorted(after_texts - before_texts)[:5]},
-                          round(time.time() - t, 2))
-                if not moved:
-                    report.fail("tap_by_ref_changed",
-                                f"none of the {len(candidates)} labeled refs changed the tree")
-                client.op("press_key", key="home")
-                time.sleep(1.5)
+                    tree_ref = tree_after
+                if retry_round:
+                    time.sleep(2.0)
+                    tree_ref = client.op("get_ui_tree")
+                elif not moved:
+                    time.sleep(1.0)
+                    tree_ref = client.op("get_ui_tree")
+            chosen = used or (ref_candidates(tree_ref) or [{"ref": "?"}])[0]
+            report.ok("tap_by_ref", {"ref": chosen["ref"],
+                                     "label": chosen.get("label") or chosen.get("title"),
+                                     "tree_changed": moved,
+                                     "rounds": attempts, "taps_tried": tried,
+                                     "new_texts": new_texts},
+                      round(time.time() - t, 2))
+            if not moved:
+                report.fail("tap_by_ref_changed",
+                            f"no labeled ref changed the screen in {attempts} rounds ({tried} taps)")
+            client.op("press_key", key="home")
+            time.sleep(1.5)
 
         # 2) swipe + home button must not break the session
         client.op("swipe", x1=w // 2, y1=int(h * 0.75), x2=w // 2, y2=int(h * 0.35),

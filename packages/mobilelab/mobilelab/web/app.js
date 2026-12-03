@@ -22,6 +22,7 @@ const state = {
   typeTimer: null,
   pointers: new Map(),
   pinch: null,
+  fast: false,        // small frames from the rolling buffer instead of full-res MJPEG
   abort: null,        // AbortController for the current stream
   decoder: null,      // VideoDecoder when h264 is in use
   avcc: null,         // null = not tried yet, false = this session has no h264
@@ -139,6 +140,10 @@ function startStream() {
   // H.264 first: on iOS serve-sim encodes it at a fraction of the MJPEG cost.
   // Anything unexpected (no route, no WebCodecs, decoder error) drops to MJPEG
   // rather than leaving a blank screen.
+  if (state.fast && session.platform === "ios") {
+    startMjpeg(session, "buffer");
+    return;
+  }
   const wantAvcc = session.platform === "ios" && "VideoDecoder" in window && state.avcc !== false;
   if (wantAvcc) {
     startAvcc(session).catch((err) => {
@@ -151,13 +156,21 @@ function startStream() {
   }
 }
 
-function startMjpeg(session) {
+function startMjpeg(session, mode = "mjpeg") {
   const img = $("#screen");
   $("#canvas").hidden = true;
   img.hidden = false;
-  img.src = `/v1/sessions/${session.id}/stream.mjpeg?fps=${state.fps}&t=${Date.now()}`;
+  // The rolling buffer is the fastest thing a 0.1.50 helper offers: it encodes
+  // small frames on its own cadence, so the client sees ~2.7x more updates at a
+  // fraction of the bytes. Softer image, and only on iOS.
+  const url = mode === "buffer"
+    ? `/v1/sessions/${session.id}/stream.buffer?size=960&fps=8&t=${Date.now()}`
+    : `/v1/sessions/${session.id}/stream.mjpeg?fps=${state.fps}&t=${Date.now()}`;
+  img.src = url;
   $("#fps-badge").hidden = false;
-  $("#fps-badge").textContent = `${state.fps} fps ceiling · mjpeg`;
+  $("#fps-badge").textContent = mode === "buffer"
+    ? "fast mode · 960 px · buffer"
+    : `${state.fps} fps ceiling · mjpeg`;
 }
 
 function stopStream() {
@@ -513,6 +526,12 @@ document.querySelectorAll("[data-key]").forEach((btn) => {
     try { await op("press_key", { key: btn.dataset.key }); }
     catch (err) { toast(err.message, "err"); }
   });
+});
+
+$("#btn-fast").addEventListener("click", () => {
+  state.fast = !state.fast;
+  $("#btn-fast").classList.toggle("is-on", state.fast);
+  if (state.session) startStream();
 });
 
 $("#btn-rotate").addEventListener("click", async () => {

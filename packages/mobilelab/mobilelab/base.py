@@ -29,7 +29,7 @@ class SessionConfig:
     ttl: float = 3600.0
     idle_timeout: float = 0.0               # 0 = disabled
     max_fps: float = 12.0                   # live MJPEG relay cap
-    codec: str = "mjpeg"                    # iOS stream codec preference
+    codec: str = "h264"                     # iOS capture codec: hardware H.264 costs ~6x fewer bytes than JPEG
     headless: bool = True
     streaming: bool = True
     recording: bool = False

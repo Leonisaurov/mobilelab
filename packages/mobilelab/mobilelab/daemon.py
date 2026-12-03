@@ -159,7 +159,7 @@ class SessionManager:
             ttl=parse_duration(payload.get("ttl_seconds", payload.get("ttl")), 3600.0),
             idle_timeout=parse_duration(payload.get("idle_timeout"), 0.0),
             max_fps=float(payload.get("max_fps", 12)),
-            codec=str(payload.get("codec", "mjpeg")),
+            codec=str(payload.get("codec", "h264")),
             headless=bool(payload.get("headless", True)),
             streaming=bool(payload.get("streaming", True)),
             recording=bool(payload.get("recording", False)),
@@ -506,6 +506,18 @@ class Handler(BaseHTTPRequestHandler):
         if rest == "/stream.mjpeg" and method == "GET":
             d.relay_stream(session, self, fps=float((query.get("fps") or [session.cfg.max_fps])[0]))
             return
+        if rest == "/stream.buffer" and method == "GET":
+            fps = float((query.get("fps") or [8])[0])
+            size = int((query.get("size") or [960])[0])
+            quality = float((query.get("quality") or [0.6])[0])
+            stream = getattr(session.backend, "stream_small_frames", None)
+            if stream is None:
+                raise UnsupportedOperation("get_stream", session.platform,
+                                           "this backend has no rolling-buffer stream")
+            d.relay_stream(session, self, fps=fps, note=f"buffer {size}px",
+                           source=lambda: stream(fps=fps, size=size, quality=quality))
+            return
+
         if rest == "/stream.avcc" and method == "GET":
             d.relay_avcc(session, self)
             return
@@ -731,7 +743,8 @@ class Daemon:
         return {"op": op, "result": result, "seconds": elapsed}
 
     # ── streaming ───────────────────────────────────────────────────────────
-    def relay_stream(self, session: Session, handler: Handler, fps: float) -> None:
+    def relay_stream(self, session: Session, handler: Handler, fps: float,
+                     source=None, note: str = "mjpeg") -> None:
         """Relay device frames to one browser.
 
         Three properties make this feel fast rather than merely work:
@@ -755,6 +768,7 @@ class Daemon:
         handler.send_header("X-Accel-Buffering", "no")  # nginx: hand frames straight through
         handler.end_headers()
         session.metrics["stream_clients"] += 1
+        self.log(f"stream client attached ({note}, fps<={fps})")
         interval = 1.0 / max(0.5, min(fps, 30.0))
         refresh_after = 10.0    # resend an unchanged frame this often so proxies stay alive
         last_sent = 0.0
@@ -764,7 +778,8 @@ class Daemon:
         try:
             while attempts < 5:
                 try:
-                    for frame in backend.stream_frames():
+                    frames = source() if source is not None else backend.stream_frames()
+                    for frame in frames:
                         now = time.time()
                         # Do NOT throttle by sleeping here: serve-sim serves the
                         # framebuffer and the HID channel from one loop, so a
@@ -834,6 +849,7 @@ class Daemon:
         handler.send_header("X-Accel-Buffering", "no")
         handler.end_headers()
         session.metrics["stream_clients"] += 1
+        self.log(f"stream client attached ({note}, fps<={fps})")
         session.metrics["avcc_clients"] = session.metrics.get("avcc_clients", 0) + 1
         try:
             for chunk in stream():

@@ -283,3 +283,9 @@ input:focus, select:focus { outline: none; border-color: var(--accent); }
   .session-picker { margin-left: 0; width: 100%; }
   .session-picker select { max-width: 100%; flex: 1; }
 }
+
+.btn.is-on {
+  background: var(--accent, #2f6fed);
+  color: #fff;
+  border-color: transparent;
+}

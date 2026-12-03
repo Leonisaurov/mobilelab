@@ -1162,6 +1162,44 @@ class IOSBackend(Backend):
             except Exception:  # noqa: BLE001
                 pass
 
+    def stream_small_frames(self, fps: float = 8.0, size: int = 960,
+                            quality: float = 0.6) -> Iterator[Frame]:
+        """Poll serve-sim's rolling buffer of small frames.
+
+        The full-resolution path is capped around 2 fps by serve-sim's per-frame
+        work — measured at 1.99 fps for MJPEG and 1.92 for hardware H.264 on arm64.
+        The buffer encodes *small* frames on its own cadence and hands back the
+        latest one already encoded: 5.5 fps at 960 px and ~53 KB per frame on the
+        same device. It is a "see what the app is doing" mode, not a video stream.
+        """
+        assert self.http is not None, "session not started"
+        assert self.base
+        start = self.http.request(
+            "POST", f"{self.base}/buffer/start?fps={int(fps)}&size={int(size)}&quality={quality}")
+        status, body, _ = start
+        if status != 200:
+            raise UnsupportedOperation(
+                "get_stream", "ios",
+                f"this serve-sim build has no rolling buffer (HTTP {status}: "
+                f"{body[:120].decode('latin-1', 'replace')})")
+        interval = 1.0 / max(1.0, min(fps, 15.0))
+        last = b""
+        try:
+            while True:
+                status, payload, headers = self.http.request("GET", f"{self.base}/buffer/frame", timeout=20)
+                if status == 200 and payload and payload != last:
+                    last = payload
+                    yield Frame(payload=payload, at=time.time(), content_type="image/jpeg")
+                elif status not in (200, 404):
+                    self.log(f"buffer frame HTTP {status}; stopping")
+                    break
+                time.sleep(interval)
+        finally:
+            try:
+                self.http.request("POST", f"{self.base}/buffer/stop", timeout=10)
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"could not stop the buffer: {exc}")
+
     def stream_frames(self) -> Iterator[Frame]:
         assert self.http is not None, "session not started"
         url = f"{self.http.base_url}{self.base}/stream.mjpeg"

@@ -107,6 +107,23 @@ The first attempt at this spike also documented a prerequisite: a command-line t
 dies with `Assertion failed: (did_initialize) ... CGS_REQUIRE_INIT` until it
 registers an accessory `NSApplication` to get a window-server connection.
 
+Second run (same image, run `47050427497`), measuring the two things the first one
+left open:
+
+```
+rotation running     95 frames / 5.30 s -> 17.9 fps   268 KB   0.4 Mbps
+screen still        229 frames / 4.10 s -> 55.9 fps   572 KB   1.1 Mbps
+SCK_WINDOW 299x681 -> 598x1362   (unchanged after Cmd+1)
+```
+
+* **Capture is not the limit**: 56 fps still, 18 fps while rotating — and a rotation
+  re-renders the entire screen every frame, so that is the worst case, not the
+  typical one.
+* **1:1 is not reachable this way**: `Cmd+1` (Physical Size) sent through System
+  Events left the window at 299x681, so UI scripting is blocked or ineffective. The
+  helper would ship at ~50% scale unless the window size can be set another way
+  (untested: a Simulator preference, or launching it with a fixed scale).
+
 ## Second finding: the pinned serve-sim no longer captures on the Intel image
 
 Every measurement attempt after 02:30 (07 runs) died the same way — including

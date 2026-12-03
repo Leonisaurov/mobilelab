@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "packages", "mobilelab"))
 
-from mobilelab.e2e import ref_candidates  # noqa: E402
+from mobilelab.e2e import find_field, ref_candidates  # noqa: E402
 
 TREE = {
     "role": "window",
@@ -46,6 +46,31 @@ class RefCandidateTests(unittest.TestCase):
 
     def test_a_tree_with_no_labels_yields_nothing(self):
         self.assertEqual(ref_candidates({"role": "window", "children": []}), [])
+
+
+APP_TREE = {
+    "role": "window",
+    "children": [
+        {"role": "staticText", "label": "MobileLab Demo", "ref": "@e1"},
+        {"role": "textField", "label": "", "ref": "@e2"},           # empty label
+        {"role": "button", "label": "Increment", "ref": "@e3"},
+    ],
+}
+
+
+class FindFieldTests(unittest.TestCase):
+    def test_finds_a_field_by_role_even_with_no_label(self):
+        found = find_field(APP_TREE)
+        self.assertIsNotNone(found)
+        self.assertEqual(found["ref"], "@e2")
+
+    def test_finds_a_field_by_identifier(self):
+        tree = {"children": [{"class": "UITextField", "identifier": "input"}]}
+        self.assertIsNotNone(find_field(tree))
+
+    def test_ignores_a_tree_without_inputs(self):
+        tree = {"children": [{"role": "button", "label": "Next"}]}
+        self.assertIsNone(find_field(tree))
 
 
 if __name__ == "__main__":

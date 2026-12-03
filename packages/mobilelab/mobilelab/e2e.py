@@ -185,6 +185,33 @@ def ref_candidates(node: Any, limit: int = 5) -> List[Dict[str, Any]]:
     return out
 
 
+FIELD_HINTS = ("textfield", "text field", "edittext", "textinput", "input")
+
+
+def find_field(node: Any) -> Optional[Dict[str, Any]]:
+    """A text input node, found by what it *is*, not by its placeholder.
+
+    A UITextField with no text yet may publish an empty label, so searching for
+    "type here" silently found nothing and the suite typed into nowhere.
+    """
+    if isinstance(node, dict):
+        for key in ("class", "role", "type", "identifier", "name", "content_desc", "label"):
+            value = node.get(key)
+            if isinstance(value, str) and any(hint in value.lower() for hint in FIELD_HINTS):
+                return node
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                found = find_field(value)
+                if found:
+                    return found
+    elif isinstance(node, list):
+        for item in node:
+            found = find_field(item)
+            if found:
+                return found
+    return None
+
+
 def find_by_text(node: Any, needle: str) -> Optional[Dict[str, Any]]:
     if isinstance(node, dict):
         for key in ("text", "label", "value", "title", "content_desc"):
@@ -429,8 +456,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                                          "texts": len(collect_text(tree))})
                 typed = args.typed
                 target = (find_by_text(tree, "type here") or find_by_text(tree, "input")
-                          or find_by_text(tree, "type"))
+                          or find_by_text(tree, "type") or find_field(tree))
                 focused = None
+                if target is None:
+                    # Do not type into nowhere and call it a typo: say what the
+                    # tree actually contained, so the next run is diagnosable.
+                    sample = sorted(set(collect_text(tree)))[:12]
+                    report.fail("type_text_target",
+                                "no input field found in the app tree; texts: " + ", ".join(sample))
                 if target:
                     # prefer a semantic ref (iOS serve-sim @eN) over coordinates
                     if target.get("ref"):
@@ -464,8 +497,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                                         "visible_after_s": round(time.time() - t, 1)},
                           round(time.time() - t, 2))
                 if not landed:
+                    tree_focus = client.op("get_ui_tree")
+                    sample = sorted(set(collect_text(tree_focus)))[:12]
                     report.fail("type_text_visible",
-                                "typed text did not appear in the UI tree")
+                                f"typed text did not appear in the UI tree "
+                                f"(focused_by={focused}; texts now: {', '.join(sample)})")
 
                 # navigation: tap a control whose label says 'next'/'second'
                 nav = (find_by_text(tree2, "next") or find_by_text(tree2, "second")

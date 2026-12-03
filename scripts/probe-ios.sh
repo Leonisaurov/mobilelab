@@ -107,8 +107,8 @@ servesim)
   open -ga Simulator >/dev/null 2>&1 || true
   for _ in $(seq 1 30); do pgrep -x Simulator >/dev/null && break; sleep 1; done
   log "Simulator.app: $(pgrep -x Simulator >/dev/null && echo running || echo absent)"
-  log "starting preview server (codec=mjpeg) on :3200"
-  nohup serve-sim -p 3200 --codec mjpeg "$U" > "$OUT/serve-sim.log" 2>&1 &
+  log "starting preview server (codec=${SERVE_SIM_CODEC:-h264}) on :3200"
+  nohup serve-sim -p 3200 --codec "${SERVE_SIM_CODEC:-h264}" "$U" > "$OUT/serve-sim.log" 2>&1 &
   echo $! > "$OUT/serve-sim.pid"
   for i in $(seq 1 60); do
     if curl -sf -m 2 http://127.0.0.1:3200/helper/"$U"/health >/dev/null 2>&1; then

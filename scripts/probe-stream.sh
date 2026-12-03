@@ -124,7 +124,7 @@ ensure_server() {
   open -ga Simulator >/dev/null 2>&1 || true
   for _ in $(seq 1 30); do pgrep -x Simulator >/dev/null && break; sleep 1; done
   command -v serve-sim >/dev/null || npm i -g "serve-sim@$ver" >>"$SUM" 2>&1
-  nohup serve-sim -p 3200 --codec mjpeg "$U" > "$OUT/serve-sim-stream.log" 2>&1 &
+  nohup serve-sim -p 3200 --codec "${SERVE_SIM_CODEC:-h264}" "$U" > "$OUT/serve-sim-stream.log" 2>&1 &
   echo $! > "$OUT/serve-sim-stream.pid"
   for i in $(seq 1 60); do
     if curl -sf -m 2 "$BASE/$U/health" >/dev/null 2>&1; then

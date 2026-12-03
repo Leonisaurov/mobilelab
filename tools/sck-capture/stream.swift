@@ -113,6 +113,9 @@ func envelope(tag: UInt8, payload: Data) -> Data {
 final class Encoder: @unchecked Sendable {
     private let session: VTCompressionSession
     private var loggedDescription = false
+    private(set) var submitted = 0
+    private(set) var emitted = 0
+    private var loggedStatus = false
 
     init?(width: Int, height: Int, fps: Double, bitsPerSecond: Int) {
         var session: VTCompressionSession?
@@ -144,15 +147,25 @@ final class Encoder: @unchecked Sendable {
                                  value: NSNumber(value: bitsPerSecond))
         _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
                                  value: NSNumber(value: Int(fps * 2)))
+        _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate,
+                                 value: NSNumber(value: Int(fps)))
         VTCompressionSessionPrepareToEncodeFrames(session)
     }
 
     func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime) {
-        VTCompressionSessionEncodeFrame(
+        var flags: VTEncodeInfoFlags = []
+        let status = VTCompressionSessionEncodeFrame(
             session, imageBuffer: pixelBuffer, presentationTimeStamp: pts,
             duration: .invalid, frameProperties: nil,
             sourceFrameRefcon: Unmanaged.passUnretained(self).toOpaque(),
-            infoFlagsOut: nil)
+            infoFlagsOut: &flags)
+        submitted += 1
+        if status != noErr || flags.contains(.frameDropped) {
+            if !loggedStatus {
+                print("SCK_EVENT encode status=\(status) dropped=\(flags.contains(.frameDropped)) after \(submitted) frames")
+                loggedStatus = true
+            }
+        }
     }
 
     /// avcC, exactly as the browser expects it before the first NAL.
@@ -184,6 +197,7 @@ final class Encoder: @unchecked Sendable {
     }
 
     func handle(_ sampleBuffer: CMSampleBuffer) {
+        emitted += 1
         guard let format = CMSampleBufferGetFormatDescription(sampleBuffer) else { return }
         if !loggedDescription {
             print("SCK_EVENT first encoded sample")
@@ -222,6 +236,10 @@ final class Encoder: @unchecked Sendable {
 final class Capture: NSObject, SCStreamOutput, @unchecked Sendable {
     private var encoder: Encoder?
     private var framesSeen = 0
+
+    var seen: Int { framesSeen }
+    var submitted: Int { encoder?.submitted ?? 0 }
+    var emitted: Int { encoder?.emitted ?? 0 }
 
     func start() async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -368,7 +386,9 @@ struct StreamMain {
         statsTimer.schedule(deadline: .now() + 5, repeating: 5)
         statsTimer.setEventHandler {
             let stats = sink.stats()
-            print("SCK_LIVE frames=\(stats.frames) size=\(stats.width)x\(stats.height)")
+            print("SCK_LIVE frames=\(stats.frames) captured=\(capture.seen) "
+                  + "submitted=\(capture.submitted) emitted=\(capture.emitted) "
+                  + "size=\(stats.width)x\(stats.height)")
         }
         statsTimer.resume()
 

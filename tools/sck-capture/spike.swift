@@ -43,6 +43,13 @@ final class Recorder: NSObject, SCStreamOutput, @unchecked Sendable {
 @main
 struct Spike {
     static func main() async {
+        // A command-line tool has no connection to the window server, and
+        // ScreenCaptureKit asserts on that ("CGS_REQUIRE_INIT"). Registering as an
+        // accessory app is the documented way to get one without a dock icon.
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        _ = CGMainDisplayID()
+
         let args = CommandLine.arguments
         let seconds = args.count > 1 ? (Double(args[1]) ?? 3.0) : 3.0
         let output = args.count > 2 ? args[2] : "sck-spike.mp4"
